@@ -1,0 +1,16 @@
+build/
+*.apk
+*.keystore
+*.jks
+# Native libraries and models are fetched by fetch-native-libs.sh,
+# not stored in the repository.
+libs/**/*.so
+*.onnx
+model*.onnx
+tokens.txt
+tokenizer.json
+# Launcher PNGs are optional; adaptive-icon XML is the source of truth.
+res/mipmap-*/ic_launcher*.png
+.DS_Store
+*.log
+local.properties
