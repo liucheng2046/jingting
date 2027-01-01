@@ -46,3 +46,22 @@
   headers, vendored unmodified to compile `jni/opus_mt_jni.c`, a small
   original JNI bridge that runs OPUS-MT on the bundled
   `libonnxruntime.so` (see above). ONNX Runtime license: MIT.
+
+## llama.cpp (bundled native library since v0.43)
+- `libs/arm64-v8a/libhymt_jni.so` statically links llama.cpp/ggml
+  (https://github.com/ggml-org/llama.cpp) including the STQ1_0 kernel
+  from PR #22836 (Tencent AngelSlim), built unmodified with the Android
+  NDK; `jni/hymt_jni.cpp` is an original small JNI bridge.
+  `libs/arm64-v8a/libc++_shared.so` is the NDK C++ runtime.
+- llama.cpp license: MIT License.
+
+## Hy-MT1.5-1.8B-1.25bit model (downloaded in-app, not bundled)
+- `Hy-MT1.5-1.8B-1.25bit.gguf` (461,860,704 bytes) from
+  `AngelSlim/Hy-MT1.5-1.8B-1.25bit-GGUF`, downloaded at runtime from
+  hf-mirror.com with huggingface.co as fallback into the app's private
+  storage. The model is not redistributed inside this APK.
+- Powered by Tencent HY. Tencent HY is licensed under the Tencent HY
+  Community License Agreement, Copyright © 2025 Tencent. All Rights
+  Reserved. The trademark rights of "Tencent HY" are owned by Tencent
+  or its affiliate. (Territory excludes EU/UK/South Korea; see the
+  License.txt in the model repository.)

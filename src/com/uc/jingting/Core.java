@@ -2023,6 +2023,10 @@ public final class Core {
         public String subEnPath = "", subZhPath = "";
         public long subEnFsId = 0, subZhFsId = 0;
         public boolean isCloud() { return cloudPath != null && !cloudPath.isEmpty(); }
+        // v0.41: stream episode (streamUrl = direct audio URL); v0.42 podcast import/preview.
+        public String streamUrl = "", coverUrl = "", transcriptUrl = "";
+        public String titleZh = ""; // v0.44: cached Chinese title translation
+        public boolean isStream() { return streamUrl != null && !streamUrl.isEmpty(); }
     }
 
     public static String itemsToJson(List<Item> items) {
@@ -2049,7 +2053,11 @@ public final class Core {
               .append("\"subEnPath\":").append(jsonStr(it.subEnPath)).append(',')
               .append("\"subEnFsId\":").append(it.subEnFsId).append(',')
               .append("\"subZhPath\":").append(jsonStr(it.subZhPath)).append(',')
-              .append("\"subZhFsId\":").append(it.subZhFsId)
+              .append("\"subZhFsId\":").append(it.subZhFsId).append(',')
+              .append("\"streamUrl\":").append(jsonStr(it.streamUrl)).append(',')
+              .append("\"coverUrl\":").append(jsonStr(it.coverUrl)).append(',')
+              .append("\"transcriptUrl\":").append(jsonStr(it.transcriptUrl)).append(',')
+              .append("\"titleZh\":").append(jsonStr(it.titleZh))
               .append('}');
         }
         return sb.append(']').toString();
@@ -2082,6 +2090,10 @@ public final class Core {
                 it.subEnFsId = (long) asNum(m.get("subEnFsId"));
                 it.subZhPath = asStr(m.get("subZhPath"));
                 it.subZhFsId = (long) asNum(m.get("subZhFsId"));
+                it.streamUrl = asStr(m.get("streamUrl"));
+                it.coverUrl = asStr(m.get("coverUrl"));
+                it.transcriptUrl = asStr(m.get("transcriptUrl"));
+                it.titleZh = asStr(m.get("titleZh"));
                 if (!it.id.isEmpty()) out.add(it);
             }
         } catch (Exception ignored) {}
@@ -3157,6 +3169,97 @@ public final class Core {
         return out;
     }
 
+    // ---------- v0.42: category picker (one-screen, no long chip scroll) ----------
+    /**
+     * Recently-used categories, most recent first: chosen moves to front,
+     * duplicates drop, 全部/收藏 never enter (they are pinned shortcuts),
+     * capped at max.
+     */
+    public static List<String> recentCategoriesUpdate(List<String> recent,
+            String chosen, int max) {
+        List<String> out = new ArrayList<>();
+        if (chosen != null && !chosen.trim().isEmpty()
+                && !"全部".equals(chosen) && !"收藏".equals(chosen))
+            out.add(chosen);
+        if (recent != null) for (String g : recent) {
+            if (g == null || g.trim().isEmpty() || out.contains(g)
+                    || "全部".equals(g) || "收藏".equals(g)) continue;
+            out.add(g);
+        }
+        int cap = max > 0 ? max : 8;
+        while (out.size() > cap) out.remove(out.size() - 1);
+        return out;
+    }
+    /**
+     * Order for the category picker dialog. No query: 全部/收藏 pinned,
+     * then recently used, then the rest by item count (name breaks ties).
+     * With a query: only matches (every word must hit), prefix matches
+     * first, then by count — so typing two letters lands on the category.
+     */
+    public static List<String> categoryPickerOrder(List<String> groups,
+            Map<String, Integer> counts, List<String> recent, String query) {
+        List<String> all = new ArrayList<>();
+        if (groups != null) for (String g : groups)
+            if (g != null && !g.trim().isEmpty() && !all.contains(g)) all.add(g);
+        String q = query == null ? "" : query.trim().toLowerCase(java.util.Locale.ROOT);
+        java.util.function.ToIntFunction<String> cnt =
+            g -> counts == null || counts.get(g) == null ? 0 : counts.get(g);
+        if (!q.isEmpty()) {
+            String[] words = q.split("\\s+");
+            List<String> hits = new ArrayList<>();
+            for (String g : all) {
+                String hay = g.toLowerCase(java.util.Locale.ROOT);
+                boolean ok = true;
+                for (String w : words) if (!hay.contains(w)) { ok = false; break; }
+                if (ok) hits.add(g);
+            }
+            hits.sort((a, b) -> {
+                boolean pa = a.toLowerCase(java.util.Locale.ROOT).startsWith(q);
+                boolean pb = b.toLowerCase(java.util.Locale.ROOT).startsWith(q);
+                if (pa != pb) return pa ? -1 : 1;
+                int c = Integer.compare(cnt.applyAsInt(b), cnt.applyAsInt(a));
+                return c != 0 ? c : compareNaturalTitles(a, b);
+            });
+            return hits;
+        }
+        List<String> out = new ArrayList<>();
+        if (all.contains("全部")) out.add("全部");
+        if (all.contains("收藏")) out.add("收藏");
+        if (recent != null) for (String g : recent)
+            if (all.contains(g) && !out.contains(g)) out.add(g);
+        List<String> rest = new ArrayList<>();
+        for (String g : all) if (!out.contains(g)) rest.add(g);
+        rest.sort((a, b) -> {
+            int c = Integer.compare(cnt.applyAsInt(b), cnt.applyAsInt(a));
+            return c != 0 ? c : compareNaturalTitles(a, b);
+        });
+        out.addAll(rest);
+        return out;
+    }
+    /**
+     * The few quick chips shown beside the 全部分类 button: 全部, the
+     * current selection, recent ones, then biggest categories — capped
+     * so the row never scrolls sideways again.
+     */
+    public static List<String> quickCategoryChips(List<String> groups,
+            Map<String, Integer> counts, List<String> recent,
+            String selected, int max) {
+        List<String> ordered = categoryPickerOrder(groups, counts, recent, "");
+        List<String> out = new ArrayList<>();
+        int cap = max > 0 ? max : 3;
+        if (ordered.contains("全部")) out.add("全部");
+        if (selected != null && ordered.contains(selected) && !out.contains(selected))
+            out.add(selected);
+        for (String g : ordered) {
+            if (out.size() >= cap) break;
+            if (!out.contains(g) && !"收藏".equals(g)) out.add(g);
+        }
+        // 收藏 only as a quick chip when it is the current selection
+        // (already added above); otherwise it lives in the picker.
+        while (out.size() > cap) out.remove(out.size() - 1);
+        return out;
+    }
+
     /** Rename a category on all items; returns how many items moved. */
     public static int renameCategory(List<Item> items, String oldName, String newName) {
         int n = 0;
@@ -3719,7 +3822,7 @@ public final class Core {
      * eligible (deleting its file would strand the entry).
      */
     public static boolean canClearDownload(Item it) {
-        return it != null && !"sample".equals(it.id) && it.isCloud()
+        return it != null && !"sample".equals(it.id) && (it.isCloud() || it.isStream())
             && it.downloaded && it.path != null && !it.path.isEmpty();
     }
 
@@ -5216,6 +5319,142 @@ public final class Core {
     // with cues by construction and can never shift like batch replies.
     public static final String TRANSLATE_SOURCE_CLOUD = "cloud";
     public static final String TRANSLATE_SOURCE_OFFLINE = "offline";
+    // v0.44: system translation / built-in AI sources removed (uc:
+    // phone-model translation quality was poor); stored values for
+    // those sources fall back to offline translation.
+    /** Unknown -> cloud; removed phone sources -> offline. */
+    public static String normalizeTranslateSource(String v) {
+        if (TRANSLATE_SOURCE_OFFLINE.equals(v)
+                || "system".equals(v) || "builtin_ai".equals(v))
+            return TRANSLATE_SOURCE_OFFLINE;
+        return TRANSLATE_SOURCE_CLOUD;
+    }
+    // ---------- v0.44: title translation ----------
+    /** Title worth translating: has Latin letters and no cached zh yet. */
+    public static boolean needsTitleTranslation(String title, String titleZh) {
+        if (titleZh != null && !titleZh.trim().isEmpty()) return false;
+        return titleHasLatin(title);
+    }
+    public static boolean titleHasLatin(String title) {
+        if (title == null) return false;
+        int latin = 0, cjk = 0;
+        for (char c : title.toCharArray()) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) latin++;
+            else if (c >= 0x4E00 && c <= 0x9FFF) cjk++;
+        }
+        return latin >= 3 && latin > cjk;
+    }
+    /** Clean a title translation reply: first line, no quotes/labels. */
+    public static String cleanTitleTranslation(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim();
+        int nl = t.indexOf('\n');
+        if (nl >= 0) t = t.substring(0, nl).trim();
+        t = t.replaceAll("^(译文|翻译|中文标题)[:：]\\s*", "");
+        if (t.length() >= 2 && ((t.startsWith("\u201c") && t.endsWith("\u201d"))
+                || (t.startsWith("\"") && t.endsWith("\""))
+                || (t.startsWith("《") && t.endsWith("》"))))
+            t = t.substring(1, t.length() - 1).trim();
+        return t;
+    }
+    /** Accept only if it actually contains Chinese and differs. */
+    public static boolean titleTranslationOk(String title, String zh) {
+        if (zh == null || zh.trim().isEmpty()) return false;
+        if (zh.trim().equals(title == null ? "" : title.trim())) return false;
+        for (char c : zh.toCharArray())
+            if (c >= 0x4E00 && c <= 0x9FFF) return true;
+        return false;
+    }
+
+    // ---------- v0.43: Hy-MT offline translation (llama.cpp) ----------
+    // Tencent Hy-MT1.5-1.8B-1.25bit GGUF (STQ1_0, ~440MB), downloaded
+    // in-app, run via llama.cpp (PR #22836 STQ kernel) in ":offline".
+    // Snapdragon 8 Elite Gen 5 has SME but not SME2, so the 1.25bit
+    // build (not the 2bit SME2 one) is the right variant for uc's phone.
+    public static final String OFFLINE_ENGINE_HYMT = "hymt";
+    public static final String OFFLINE_ENGINE_OPUS = "opus";
+    public static String normalizeOfflineEngine(String v) {
+        return OFFLINE_ENGINE_OPUS.equals(v)
+            ? OFFLINE_ENGINE_OPUS : OFFLINE_ENGINE_HYMT;
+    }
+    /**
+     * Engine actually used for offline translation: the user's pick when
+     * its model is downloaded; if they picked Hy-MT (new default) but
+     * only OPUS-MT is on disk, keep using OPUS-MT instead of blocking
+     * (upgrade must not break working offline translation), and vice
+     * versa. Returns "" when neither model is ready.
+     */
+    public static String effectiveOfflineEngine(String pref,
+            boolean hymtReady, boolean opusReady) {
+        String want = normalizeOfflineEngine(pref);
+        if (OFFLINE_ENGINE_HYMT.equals(want))
+            return hymtReady ? OFFLINE_ENGINE_HYMT
+                : opusReady ? OFFLINE_ENGINE_OPUS : "";
+        return opusReady ? OFFLINE_ENGINE_OPUS
+            : hymtReady ? OFFLINE_ENGINE_HYMT : "";
+    }
+    public static final String HYMT_MODEL_FILE = "Hy-MT1.5-1.8B-1.25bit.gguf";
+    public static final long HYMT_MODEL_BYTES = 461860704L;
+    public static final String HYMT_MODEL_SHA256 =
+        "93e025c93cc082e73a3f142b757623a8b9cf541c020a8013ca4ee669556860ab";
+    private static final String HYMT_REPO =
+        "AngelSlim/Hy-MT1.5-1.8B-1.25bit-GGUF/resolve/main/";
+    public static String[] hymtDownloadUrls() {
+        return new String[]{
+            "https://hf-mirror.com/" + HYMT_REPO + HYMT_MODEL_FILE,
+            "https://huggingface.co/" + HYMT_REPO + HYMT_MODEL_FILE};
+    }
+    public static boolean hymtSha256Ok(String actualHex) {
+        return actualHex != null
+            && HYMT_MODEL_SHA256.equalsIgnoreCase(actualHex.trim());
+    }
+    /** ready / corrupt / partial / missing from on-disk sizes. */
+    public static String hymtModelState(long modelBytes, long partBytes) {
+        if (modelBytes == HYMT_MODEL_BYTES) return "ready";
+        if (modelBytes > 0) return "corrupt";
+        if (partBytes > 0) return "partial";
+        return "missing";
+    }
+    /**
+     * Hy-MT chat prompt for one cue. The GGUF carries Tencent's chat
+     * template with special tokens; we render it directly and tokenize
+     * with parse_special so the markers become single special ids.
+     * Previous cue is passed as reference context only (helps pronouns /
+     * names) with an explicit instruction to translate just the segment.
+     */
+    public static String hymtPrompt(String text, String prevText) {
+        String t = text == null ? "" : text.trim();
+        String prev = prevText == null ? "" : prevText.trim();
+        StringBuilder sb = new StringBuilder();
+        sb.append("<\uFF5Fhy_begin\u2581of\u2581sentence\uFF5F>")
+          .append("<\uFF5Fhy_User\uFF5F>");
+        if (!prev.isEmpty() && !prev.equals(t)) {
+            sb.append("Translate the following segment into Chinese, "
+                + "without additional explanation. The previous segment "
+                + "is only context for reference; translate only the "
+                + "segment after \"Segment:\".\nContext: ")
+              .append(prev).append("\nSegment: ").append(t);
+        } else {
+            sb.append("Translate the following segment into Chinese, "
+                + "without additional explanation. ").append(t);
+        }
+        sb.append("<\uFF5Fhy_Assistant\uFF5F>");
+        return sb.toString();
+    }
+    /** Strip special-token echoes / wrapping quotes from Hy-MT output. */
+    public static String cleanHymtOutput(String raw) {
+        if (raw == null) return "";
+        String s = raw.replaceAll("<[^>]{0,40}>", " ")
+            .replace("\uFF5F", " ").trim();
+        // drop a leading label the model sometimes adds
+        s = s.replaceFirst("^(译文|翻译|中文)[:：]\\s*", "");
+        if (s.length() >= 2
+                && ((s.startsWith("\u201C") && s.endsWith("\u201D"))
+                    || (s.startsWith("\"") && s.endsWith("\""))))
+            s = s.substring(1, s.length() - 1).trim();
+        return s.replaceAll("\\s+", " ").trim();
+    }
+
     public static final String MT_ENCODER_FILE = "encoder_model_quantized.onnx";
     public static final String MT_DECODER_FILE = "decoder_model_quantized.onnx";
     public static final String MT_TOKENIZER_FILE = "tokenizer.json";
@@ -5764,6 +6003,354 @@ public final class Core {
         }
         r.score=Math.max(0,Math.min(100,r.score));
         return r;
+    }
+
+
+    // ---------- v0.42: podcasts (Apple search + RSS subscribe) ----------
+    // v0.41's fixed free-material sources (VOA/BBC/LibriVox UI) were
+    // removed at the user's request; episodes already imported from them
+    // are ordinary stream items and keep playing. Discovery is now the
+    // keyless Apple iTunes Search API (media=podcast) plus pasted RSS
+    // feed URLs; episode lists reuse the v0.41 RSS parser below. Tapping
+    // an episode previews it as a TEMPORARY item that is never added to
+    // the library; importing is explicit and de-duplicated by audio URL.
+    public static final class Podcast {
+        public String name = "", author = "", feedUrl = "", artworkUrl = "";
+        public String genre = "", country = "";
+        public int episodeCount = 0;
+    }
+    /** One-tap English-learning searches on the podcast screen. */
+    public static final String[] PODCAST_QUICK_SEARCHES = {
+        "BBC 6 Minute English", "VOA Learning English", "All Ears English",
+        "Luke's English Podcast", "Culips English Podcast", "ESL Pod",
+        "English learning", "TED Talks Daily",
+    };
+    /** Apple iTunes podcast search URL (no key, limit 30). */
+    public static String itunesSearchUrl(String term) {
+        try {
+            return "https://itunes.apple.com/search?media=podcast"
+                + "&entity=podcast&limit=30&term="
+                + URLEncoder.encode(term == null ? "" : term.trim(), "UTF-8");
+        } catch (Exception e) { return ""; }
+    }
+    /**
+     * Parse iTunes Search JSON into podcasts. Entries without a feed URL
+     * or a name are dropped (they cannot be opened), duplicates by feed
+     * URL keep the first hit.
+     */
+    public static List<Podcast> parseItunesPodcasts(String json) {
+        List<Podcast> out = new ArrayList<>();
+        try {
+            Map<String, Object> root = asMap(parseJson(json));
+            for (Object o : asList(root.get("results"))) {
+                Map<String, Object> m = asMap(o);
+                Podcast pc = new Podcast();
+                pc.name = asStr(m.get("collectionName")).trim();
+                if (pc.name.isEmpty()) pc.name = asStr(m.get("trackName")).trim();
+                pc.feedUrl = asStr(m.get("feedUrl")).trim();
+                if (pc.name.isEmpty() || pc.feedUrl.isEmpty()) continue;
+                boolean dup = false;
+                for (Podcast q : out) if (q.feedUrl.equals(pc.feedUrl)) { dup = true; break; }
+                if (dup) continue;
+                pc.author = asStr(m.get("artistName")).trim();
+                pc.artworkUrl = asStr(m.get("artworkUrl600")).trim();
+                if (pc.artworkUrl.isEmpty()) pc.artworkUrl = asStr(m.get("artworkUrl100")).trim();
+                if (pc.artworkUrl.isEmpty()) pc.artworkUrl = asStr(m.get("artworkUrl60")).trim();
+                pc.genre = asStr(m.get("primaryGenreName")).trim();
+                pc.country = asStr(m.get("country")).trim();
+                pc.episodeCount = (int) asNum(m.get("trackCount"));
+                out.add(pc);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+    /**
+     * Normalize a pasted RSS subscription: share text around the URL,
+     * feed:// / podcast:// schemes and a missing scheme are tolerated;
+     * anything that is not an http(s) URL with a dotted host -> "".
+     */
+    public static String normalizeFeedUrlInput(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim();
+        Matcher m = Pattern.compile("(?i)(?:https?|feed|podcast)://\\S+").matcher(t);
+        if (m.find()) t = m.group();
+        t = t.replaceAll("^[<\"'(]+", "").replaceAll("[>\"'),.;]+$", "").trim();
+        String low = t.toLowerCase(java.util.Locale.ROOT);
+        if (low.startsWith("feed://")) t = "https://" + t.substring(7);
+        else if (low.startsWith("podcast://")) t = "https://" + t.substring(10);
+        else if (!low.startsWith("http://") && !low.startsWith("https://")) {
+            if (t.contains(" ") || !t.contains(".")) return "";
+            t = "https://" + t;
+        }
+        try {
+            java.net.URL u = new java.net.URL(t);
+            String host = u.getHost();
+            if (host == null || host.isEmpty()
+                    || (!host.contains(".") && !"localhost".equals(host))) return "";
+            return t;
+        } catch (Exception e) { return ""; }
+    }
+    public static final class Episode {
+        public String title = "", audioUrl = "", mime = "", desc = "";
+        public String coverUrl = "", transcriptUrl = "";
+        public long dateMs = 0, durationMs = 0, size = 0;
+        public boolean isAudio() {
+            if (audioUrl.isEmpty()) return false;
+            String m = mime.toLowerCase(java.util.Locale.ROOT);
+            if (m.startsWith("audio/") || m.startsWith("video/")) return true;
+            String u = audioUrl.toLowerCase(java.util.Locale.ROOT);
+            int q = u.indexOf('?'); if (q > 0) u = u.substring(0, q);
+            return u.endsWith(".mp3") || u.endsWith(".m4a") || u.endsWith(".aac")
+                || u.endsWith(".ogg") || u.endsWith(".opus") || u.endsWith(".wav")
+                || u.endsWith(".mp4") || u.endsWith(".m4v");
+        }
+    }
+    public static final class Feed {
+        public String title = "", author = "", coverUrl = "";
+        public List<Episode> episodes = new ArrayList<>();
+    }
+
+    private static String xmlUnescape(String s) {
+        if (s == null) return "";
+        String t = s.trim();
+        if (t.startsWith("<![CDATA[") && t.endsWith("]]>"))
+            t = t.substring(9, t.length() - 3);
+        t = t.replaceAll("(?s)<!\\[CDATA\\[(.*?)\\]\\]>", "$1");
+        t = t.replace("&lt;", "<").replace("&gt;", ">")
+             .replace("&quot;", "\"").replace("&apos;", "'")
+             .replace("&#39;", "'").replace("&nbsp;", " ");
+        Matcher num = Pattern.compile("&#(\\d+);").matcher(t);
+        StringBuffer sb = new StringBuffer();
+        while (num.find()) {
+            int cp = 0;
+            try { cp = Integer.parseInt(num.group(1)); } catch (Exception ignored) {}
+            num.appendReplacement(sb, Matcher.quoteReplacement(
+                cp > 0 && cp < 0x110000 ? new String(Character.toChars(cp)) : ""));
+        }
+        num.appendTail(sb);
+        return sb.toString().replace("&amp;", "&").trim();
+    }
+
+    private static String xmlTag(String block, String... names) {
+        for (String name : names) {
+            Matcher m = Pattern.compile("(?is)<" + Pattern.quote(name)
+                + "(?:\\s[^>]*)?>(.*?)</" + Pattern.quote(name) + "\\s*>")
+                .matcher(block);
+            if (m.find()) {
+                String v = xmlUnescape(m.group(1));
+                if (!v.isEmpty()) return v;
+            }
+        }
+        return "";
+    }
+
+    private static String xmlAttr(String tag, String attr) {
+        Matcher m = Pattern.compile("(?i)" + Pattern.quote(attr)
+            + "\\s*=\\s*\"([^\"]*)\"|" + Pattern.quote(attr) + "\\s*=\\s*'([^']*)'")
+            .matcher(tag);
+        if (!m.find()) return "";
+        return xmlUnescape(m.group(1) != null ? m.group(1) : m.group(2));
+    }
+
+    /** itunes:duration: "3723", "62:03" or "1:02:03" -> ms (0 unknown). */
+    public static long parseItunesDuration(String s) {
+        if (s == null) return 0;
+        String t = s.trim();
+        if (t.isEmpty()) return 0;
+        try {
+            if (!t.contains(":")) return Math.round(Double.parseDouble(t) * 1000);
+            long sec = 0;
+            for (String part : t.split(":")) sec = sec * 60 + Long.parseLong(part.trim());
+            return sec * 1000;
+        } catch (Exception e) { return 0; }
+    }
+
+    /** RFC-822 pubDate -> epoch ms (0 unknown). */
+    public static long parseRssDate(String s) {
+        if (s == null || s.trim().isEmpty()) return 0;
+        String[] fmts = {"EEE, dd MMM yyyy HH:mm:ss Z", "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "dd MMM yyyy HH:mm:ss Z", "yyyy-MM-dd'T'HH:mm:ssZ",
+            "yyyy-MM-dd'T'HH:mm:ss.SSSZ"};
+        String t = s.trim().replaceAll("(?i)\\bGMT\\b", "+0000")
+            .replaceAll("(?i)\\bUTC\\b", "+0000");
+        for (String f : fmts) {
+            try {
+                return new java.text.SimpleDateFormat(f, java.util.Locale.US)
+                    .parse(t).getTime();
+            } catch (Exception ignored) {}
+        }
+        return 0;
+    }
+
+    private static String stripHtml(String s) {
+        if (s == null) return "";
+        return xmlUnescape(s).replaceAll("(?is)<[^>]+>", " ")
+            .replaceAll("\\s+", " ").trim();
+    }
+
+    /**
+     * Parse a podcast RSS feed (regex-based, JVM-testable): channel
+     * title/author/cover + items with enclosure audio, itunes tags and
+     * podcast:transcript links. Non-audio items are kept with empty
+     * audioUrl so the UI can explain, callers filter via isAudio().
+     */
+    public static Feed parseRssFeed(String xml) {
+        Feed feed = new Feed();
+        if (xml == null || xml.trim().isEmpty()) return feed;
+        String head = xml;
+        int firstItem = xml.toLowerCase(java.util.Locale.ROOT).indexOf("<item");
+        if (firstItem > 0) head = xml.substring(0, firstItem);
+        feed.title = stripHtml(xmlTag(head, "title"));
+        feed.author = stripHtml(xmlTag(head, "itunes:author", "author",
+            "itunes:owner", "managingEditor"));
+        Matcher img = Pattern.compile("(?is)<itunes:image\\b[^>]*>").matcher(head);
+        if (img.find()) feed.coverUrl = xmlAttr(img.group(), "href");
+        if (feed.coverUrl.isEmpty()) {
+            String imgBlock = xmlTag(head, "image");
+            feed.coverUrl = xmlTag(imgBlock, "url");
+        }
+        Matcher items = Pattern.compile("(?is)<item(?:\\s[^>]*)?>(.*?)</item\\s*>")
+            .matcher(xml);
+        while (items.find()) {
+            String b = items.group(1);
+            Episode e = new Episode();
+            e.title = stripHtml(xmlTag(b, "title"));
+            if (e.title.isEmpty()) e.title = "未命名单集";
+            e.desc = stripHtml(xmlTag(b, "itunes:summary", "description",
+                "content:encoded"));
+            if (e.desc.length() > 300) e.desc = e.desc.substring(0, 300);
+            e.dateMs = parseRssDate(xmlTag(b, "pubDate", "dc:date"));
+            e.durationMs = parseItunesDuration(xmlTag(b, "itunes:duration"));
+            Matcher enc = Pattern.compile("(?is)<enclosure\\b[^>]*>").matcher(b);
+            if (enc.find()) {
+                e.audioUrl = xmlAttr(enc.group(), "url");
+                e.mime = xmlAttr(enc.group(), "type");
+                try { e.size = Long.parseLong(xmlAttr(enc.group(), "length")); }
+                catch (Exception ignored) {}
+            }
+            if (e.audioUrl.isEmpty()) { // some feeds use media:content
+                Matcher mc = Pattern.compile("(?is)<media:content\\b[^>]*>").matcher(b);
+                if (mc.find()) {
+                    e.audioUrl = xmlAttr(mc.group(), "url");
+                    e.mime = xmlAttr(mc.group(), "type");
+                }
+            }
+            Matcher eimg = Pattern.compile("(?is)<itunes:image\\b[^>]*>").matcher(b);
+            e.coverUrl = eimg.find() ? xmlAttr(eimg.group(), "href") : feed.coverUrl;
+            Matcher tr = Pattern.compile("(?is)<podcast:transcript\\b[^>]*>").matcher(b);
+            String best = "";
+            while (tr.find()) {
+                String url = xmlAttr(tr.group(), "url");
+                String type = xmlAttr(tr.group(), "type").toLowerCase(java.util.Locale.ROOT);
+                if (url.isEmpty()) continue;
+                if (type.contains("vtt") || type.contains("srt")
+                        || url.toLowerCase(java.util.Locale.ROOT).contains(".vtt")
+                        || url.toLowerCase(java.util.Locale.ROOT).contains(".srt")) {
+                    best = url; break;
+                }
+                if (best.isEmpty() && (type.contains("json") || type.contains("text")))
+                    best = url;
+            }
+            e.transcriptUrl = best;
+            feed.episodes.add(e);
+        }
+        return feed;
+    }
+
+    /** Title/desc keyword filter for RSS episode lists (all words must hit). */
+    public static List<Episode> filterEpisodes(List<Episode> eps, String query) {
+        List<Episode> out = new ArrayList<>();
+        if (eps == null) return out;
+        String q = query == null ? "" : query.trim().toLowerCase(java.util.Locale.ROOT);
+        if (q.isEmpty()) { out.addAll(eps); return out; }
+        String[] words = q.split("\\s+");
+        for (Episode e : eps) {
+            String hay = (e.title + " " + e.desc).toLowerCase(java.util.Locale.ROOT);
+            boolean ok = true;
+            for (String w : words) if (!hay.contains(w)) { ok = false; break; }
+            if (ok) out.add(e);
+        }
+        return out;
+    }
+
+    /** Dedup key: direct audio URL already in the library. */
+    public static boolean streamUrlExists(List<Item> items, String audioUrl) {
+        if (audioUrl == null || audioUrl.isEmpty()) return false;
+        for (Item it : items)
+            if (audioUrl.equals(it.streamUrl)) return true;
+        return false;
+    }
+
+    /** Build a library item from a podcast episode; category = group. */
+    public static Item materialItem(String sourceName, String group, Episode e,
+            String id, long nowMs) {
+        Item it = new Item();
+        it.id = id;
+        it.title = e.title;
+        it.source = sourceName == null || sourceName.isEmpty() ? "播客" : sourceName;
+        it.group = group == null || group.trim().isEmpty() ? it.source : group.trim();
+        it.streamUrl = e.audioUrl;
+        it.coverUrl = e.coverUrl;
+        it.transcriptUrl = e.transcriptUrl;
+        it.size = e.size;
+        it.durationMs = e.durationMs;
+        it.dateMs = e.dateMs > 0 ? e.dateMs : nowMs;
+        it.downloaded = false;
+        it.path = "";
+        return it;
+    }
+
+    // Preview (试听) items live only in memory: id carries this prefix,
+    // they are never added to the library list, so saveItems() can never
+    // persist them and the material library stays unpolluted.
+    public static final String PREVIEW_ID_PREFIX = "preview_";
+    public static boolean isPreviewItem(Item it) {
+        return it != null && it.id != null && it.id.startsWith(PREVIEW_ID_PREFIX);
+    }
+    /** Temporary stream item for previewing one episode without importing. */
+    public static Item previewItem(String podcastName, Episode e, long nowMs) {
+        Item it = materialItem("播客试听", podcastName, e,
+            PREVIEW_ID_PREFIX + Integer.toHexString(
+                (e == null ? "" : e.audioUrl).hashCode()), nowMs);
+        return it;
+    }
+    /**
+     * Import episodes into the library (category = podcast name),
+     * skipping non-audio and audio URLs already present — including
+     * duplicates inside the same batch. Returns how many were added;
+     * the caller persists (saveItems / ensureCategory).
+     */
+    public static int importEpisodes(List<Item> items, String sourceName,
+            String group, List<Episode> eps, long nowMs) {
+        int added = 0;
+        if (items == null || eps == null) return 0;
+        for (Episode e : eps) {
+            if (e == null || !e.isAudio() || streamUrlExists(items, e.audioUrl))
+                continue;
+            String id = "pod" + nowMs + "_" + added + "_"
+                + Integer.toHexString(e.audioUrl.hashCode());
+            int suffix = 0;
+            boolean clash = true;
+            while (clash) {
+                clash = false;
+                for (Item it : items) if (id.equals(it.id)) { clash = true; break; }
+                if (clash) id = id + "_" + (++suffix);
+            }
+            items.add(materialItem(sourceName, group, e, id, nowMs));
+            added++;
+        }
+        return added;
+    }
+    /** Plain-language network hint; Apple/podcast hosts are overseas. */
+    public static String podcastNetError(String what, String detail) {
+        return what + "失败：" + (detail == null ? "" : detail)
+            + "\n\nApple 播客搜索和多数播客服务器在境外，大陆网络可能直连不通，"
+            + "可以检查网络、稍后重试，或在能访问外网的网络（如已开启的代理/VPN）下再试。"
+            + "已导入并下载到本地的材料不受影响，可离线听。";
+    }
+    /** Kept name for stream-playback failures of imported episodes. */
+    public static String materialNetError(String what, String detail) {
+        return podcastNetError(what, detail);
     }
 
 }

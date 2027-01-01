@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# v0.44: title translation + remove phone system/builtin-AI translation sources.
+# v0.43: Hy-MT offline translation (llama.cpp STQ1_0) + builtin-AI probe.
+# v0.42: podcast search/RSS preview+import (free materials removed), category picker, system translation.
+# v0.41: free materials (VOA/BBC RSS + LibriVox) + shorter search hint.
 # v0.40: video-first compact layout + 2.0x speed.
 # v0.39: shadowing word-by-word score (offline-first) + background playback FGS.
 # v0.38: geometric glyph hit test for inline 解析/✎ (blank area plays cue).
@@ -31,21 +35,12 @@
 # the app downloads it at runtime.
 set -euo pipefail
 cd "$(dirname "$0")"
-for f in libs/arm64-v8a/libonnxruntime.so libs/arm64-v8a/libsherpa-onnx-jni.so \
-         libs/arm64-v8a/libopusmt_jni.so assets/silero_vad.onnx; do
-  if [ ! -f "$f" ]; then
-    echo "Missing $f" >&2
-    echo "Run: bash fetch-native-libs.sh && bash jni/build_jni.sh" >&2
-    exit 1
-  fi
-done
 TC="${ANDROID_TOOLCHAIN:-$HOME/workspace/android-toolchain}"
 export JAVA_HOME="$TC/jdk17"
 export PATH="$JAVA_HOME/bin:$PATH"
 BT="$TC/sdk/build-tools/35.0.0"
 ANDROID_JAR="$TC/sdk/platforms/android-34/android.jar"
-OUT="${APK_OUT:-$PWD/build/output}"
-mkdir -p "$OUT"
+OUT="${APK_OUT:-$HOME/workspace/your_files/jingting-android}"
 rm -rf build/classes build/dex build/gen build/native build/res.zip
 mkdir -p build/classes build/dex "$OUT"
 
@@ -69,7 +64,8 @@ cp build/base.apk build/unsigned.apk
 (cd build/dex && zip -q ../unsigned.apk classes.dex)
 mkdir -p build/native/lib/arm64-v8a
 cp libs/arm64-v8a/libonnxruntime.so libs/arm64-v8a/libsherpa-onnx-jni.so \
-  libs/arm64-v8a/libopusmt_jni.so build/native/lib/arm64-v8a/
+  libs/arm64-v8a/libopusmt_jni.so libs/arm64-v8a/libhymt_jni.so \
+  libs/arm64-v8a/libc++_shared.so build/native/lib/arm64-v8a/
 (cd build/native && zip -q -0 -r ../unsigned.apk lib)
 "$BT/zipalign" -f -P 16 4 build/unsigned.apk build/aligned.apk
 
@@ -82,11 +78,11 @@ if [ ! -f build/debug.keystore ]; then
 fi
 "$BT/apksigner" sign --ks build/debug.keystore --ks-pass pass:android \
   --key-pass pass:android --min-sdk-version 21 --v1-signing-enabled=true --v2-signing-enabled=true --v3-signing-enabled=true \
-  --out "$OUT/jingting-v0.40.apk" build/aligned.apk
-echo "APK: $OUT/jingting-v0.40.apk"
-"$BT/apksigner" verify --verbose --min-sdk-version 21 "$OUT/jingting-v0.40.apk"
-"$BT/zipalign" -c -P 16 -v 4 "$OUT/jingting-v0.40.apk" | grep -E "\.so|Verification"
-"$BT/aapt2" dump badging "$OUT/jingting-v0.40.apk"
-unzip -l "$OUT/jingting-v0.40.apk" | grep -E 'lib/|classes' || true
-ls -lh "$OUT/jingting-v0.40.apk"
-sha256sum "$OUT/jingting-v0.40.apk"
+  --out "$OUT/jingting-v0.44.apk" build/aligned.apk
+echo "APK: $OUT/jingting-v0.44.apk"
+"$BT/apksigner" verify --verbose --min-sdk-version 21 "$OUT/jingting-v0.44.apk"
+"$BT/zipalign" -c -P 16 -v 4 "$OUT/jingting-v0.44.apk" | grep -E "\.so|Verification"
+"$BT/aapt2" dump badging "$OUT/jingting-v0.44.apk"
+unzip -l "$OUT/jingting-v0.44.apk" | grep -E 'lib/|classes' || true
+ls -lh "$OUT/jingting-v0.44.apk"
+sha256sum "$OUT/jingting-v0.44.apk"

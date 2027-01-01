@@ -9,6 +9,11 @@
 #   bash jni/build_jni.sh
 # (needs clang; links against the libonnxruntime.so fetched here, so run
 # this script first.)
+# libhymt_jni.so + libc++_shared.so are NOT downloaded either: build them
+# with bash jni/build_hymt.sh (needs Android NDK r27c + a llama.cpp checkout
+# including the STQ1_0 kernel from PR #22836; note the published Hy-MT GGUF
+# uses STQ1_0 tensor type id 42, see comments in jni/build_hymt.sh).
+# The Hy-MT model itself (~440MB GGUF) is downloaded in-app at runtime.
 set -euo pipefail
 cd "$(dirname "$0")"
 

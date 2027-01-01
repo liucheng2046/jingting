@@ -141,6 +141,7 @@ public class MainActivity extends Activity {
     // library state
     private List<Core.Item> items = new ArrayList<>();
     private List<String> categories = new ArrayList<>(); // saved category names (incl. empty ones)
+    private List<String> recentCategories = new ArrayList<>(); // v0.42 picker order
     private String groupFilter = "全部";
     private int sortMode = Core.SORT_RECOMMENDED; // v0.26, persisted globally
     private Button sortBtnView;
@@ -215,7 +216,7 @@ public class MainActivity extends Activity {
     private View hintView;               // top overlay hint (replaces bottom Toast)
 
     // player screen views
-    private TextView titleView, statsView, timeView, wordBar, chapterBtn, groupLabel;
+    private TextView titleView, titleZhView, statsView, timeView, wordBar, chapterBtn, groupLabel;
     private SeekBar seek;
     private Button playBtn, speedBtn, modeBtn, readingBtn, shuffleBtn, tabText, tabNotes;
     private ListView cueList;
@@ -269,6 +270,11 @@ public class MainActivity extends Activity {
     private volatile boolean mtDownloadCancelled = false;
     private TextView mtStatusView;
     private Button mtDownloadBtn;
+    // v0.43: Hy-MT offline translation model download + settings views
+    private volatile boolean hymtDownloading = false;
+    private volatile boolean hymtDownloadCancelled = false;
+    private TextView hymtStatusView;
+    private Button hymtDownloadBtn;
     private volatile int mtGen = 0;
     private ServiceConnection mtConn;
     private Messenger mtMessenger;
@@ -317,6 +323,7 @@ public class MainActivity extends Activity {
         ensureAiSlotsMigrated();
         items = Core.itemsFromJson(prefs.getString("items_json", ""));
         categories = loadCategories();
+        recentCategories = loadRecentCategories();
         if (items.isEmpty()) {
             Core.Item s = new Core.Item();
             s.id = "sample"; s.title = "示例对话 · 在咖啡馆（点开试听）";
@@ -521,11 +528,13 @@ public class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (vocabScreen == 2) buildVocabScreen();
+        if (podScreen && podCurrent != null) { podCurrent = null; podSelected.clear(); showPodcasts(); }
+        else if (podScreen) { podScreen = false; buildMainScreen(0); }
+        else if (vocabScreen == 2) buildVocabScreen();
         else if (vocabScreen == 4 || vocabScreen == 5) buildStudyHub();
         else if (vocabScreen == 1 || vocabScreen == 3) buildMainScreen(2);
         else if (editMode && !onPlayerScreen) { exitEditMode(); buildMainScreen(1); }
-        else if (onPlayerScreen) { saveProgress(); buildMainScreen(navTab); }
+        else if (onPlayerScreen) leavePlayer();
         else if (navTab != 0) buildMainScreen(0);
         else super.onBackPressed();
     }
@@ -828,6 +837,13 @@ public class MainActivity extends Activity {
             // A readable local file with no embedded picture is definitive
             // for that copy (video frames aside, handled above).
             localDefinitiveNone = bm == null;
+        }
+        if (bm == null && it.coverUrl != null && it.coverUrl.startsWith("http")
+                && (force || !localExists)) {
+            try {
+                byte[] data = httpGetBytesCapped(it.coverUrl, 2 * 1024 * 1024, null);
+                if (data != null) bm = decodeCoverBytes(data);
+            } catch (Exception ignored) {}
         }
         boolean cloudDefinitiveNone = false;
         boolean cloudFailed = false;
@@ -1474,7 +1490,7 @@ public class MainActivity extends Activity {
         if (tab != 1) exitEditMode();
         navTab = tab;
         onPlayerScreen = false;
-        vocabScreen = 0;
+        vocabScreen = 0; podScreen = false;
         if (videoFullscreen) { // leaving player: restore portrait
             videoFullscreen = false;
             try {
@@ -1541,9 +1557,17 @@ public class MainActivity extends Activity {
         t.setSingleLine(true);
         t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         texts.addView(t);
-        texts.addView(tv(isPlayingNow() ? "正在播放 · 点开继续精听" : "点击继续播放", 12, GRAY));
+        final TextView miniSub = tv(miniSubText(), 12, GRAY);
+        texts.addView(miniSub);
         mini.addView(texts);
-        Button miniPlay = toolBtn(isPlayingNow() ? "⏸" : "▶", v -> { togglePlay(); buildMainScreen(navTab); });
+        final Button miniPlay = toolBtn(isPlayingNow() ? "⏸" : "▶", null);
+        miniPlay.setOnClickListener(v -> {
+            togglePlay();
+            if (!onPlayerScreen) { // restart path opened the player instead
+                miniPlay.setText(isPlayingNow() ? "⏸" : "▶");
+                miniSub.setText(miniSubText());
+            }
+        });
         miniPlay.setTextSize(20);
         miniPlay.setTextColor(BLUE);
         miniPlay.setLayoutParams(new LinearLayout.LayoutParams(
@@ -1552,6 +1576,12 @@ public class MainActivity extends Activity {
         mini.setOnClickListener(v -> buildPlayerScreen());
         pressable(mini);
         return mini;
+    }
+
+    private String miniSubText() {
+        if (Core.isPreviewItem(currentItem))
+            return isPlayingNow() ? "播客试听中 · 未导入材料库" : "播客试听 · 未导入材料库";
+        return isPlayingNow() ? "正在播放 · 点开继续精听" : "点击继续播放";
     }
 
     private ScrollView scrollOf(LinearLayout body) {
@@ -1579,7 +1609,7 @@ public class MainActivity extends Activity {
         searchCard.setGravity(Gravity.CENTER_VERTICAL);
         searchCard.setPadding(dp(14), dp(2), dp(6), dp(2));
         final EditText search = new EditText(this);
-        search.setHint("搜编号 / 关键词，如 170、170 dg");
+        search.setHint("搜索材料");
         search.setText(searchQuery);
         search.setSingleLine(true);
         search.setBackgroundColor(Color.TRANSPARENT);
@@ -1605,7 +1635,7 @@ public class MainActivity extends Activity {
         body.addView(searchCard);
 
         // category chips
-        body.addView(categoryChips(false));
+        body.addView(categoryBar(false));
 
         // continue playing
         Core.Item last = findItem(prefs.getString("last_item", ""));
@@ -1645,6 +1675,7 @@ public class MainActivity extends Activity {
         // quick entries (all real actions): one white card, 3x2 even grid
         body.addView(sectionTitle("快捷入口"));
         body.addView(quickGrid());
+        body.addView(podcastBanner());
 
         // my categories as channel cards
         body.addView(sectionTitle("我的分类"));
@@ -1734,38 +1765,185 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Category chips. On the playlist (keepRetrieval) switching category
-     * keeps the current search/filters so the same keyword can be hunted
-     * across categories; from home it opens the category clean.
+     * v0.42 category bar (home + playlist, identical): a few quick chips
+     * (全部 / current / recent / biggest) plus a 全部分类 button opening a
+     * one-screen picker — the old sideways-scrolling chip strip hid most
+     * categories off-screen. On the playlist (keepRetrieval) switching
+     * keeps search/filters; from home it opens the category clean.
      */
-    private View categoryChips(boolean keepRetrieval) {
-        HorizontalScrollView hsv = new HorizontalScrollView(this);
-        hsv.setHorizontalScrollBarEnabled(false);
-        LinearLayout tabs = row();
-        tabs.setPadding(dp(12), dp(2), dp(12), dp(2));
+    private View categoryBar(boolean keepRetrieval) {
+        LinearLayout bar = row();
+        bar.setPadding(dp(12), dp(2), dp(12), dp(2));
         Map<String, Integer> counts = Core.categoryCounts(items);
-        for (String g : Core.groupsOf(items, categories)) {
-            Integer n = counts.get(g);
+        List<String> groups = Core.groupsOf(items, categories);
+        for (String g : Core.quickCategoryChips(groups, counts,
+                recentCategories, groupFilter, 2)) {
             final String cat = g;
-            TextView t = chip(g + " · 共" + (n == null ? 0 : n) + "篇",
-                g.equals(groupFilter), v -> {
-                    if (keepRetrieval) {
-                        groupFilter = cat;
-                        listScrollPos.remove(cat); // v0.27: top on switch
-                        selectedIds.clear();
-                        buildMainScreen(1);
-                    } else openCategory(cat);
-                });
+            Integer n = counts.get(g);
+            TextView t = chip(g + " · " + (n == null ? 0 : n),
+                g.equals(groupFilter), v -> selectCategory(cat, keepRetrieval));
+            t.setSingleLine(true);
+            t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            t.setPadding(dp(8), dp(7), dp(8), dp(7));
+            LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+            qlp.setMargins(dp(4), dp(4), dp(4), dp(4));
+            t.setLayoutParams(qlp);
             if (!"全部".equals(g) && !"收藏".equals(g))
                 t.setOnLongClickListener(v -> { showCategoryMenu(cat); return true; });
-            tabs.addView(t);
+            bar.addView(t);
         }
-        tabs.addView(chip("＋ 新建分类", false, v -> promptNewCategory(null)));
-        hsv.addView(tabs);
-        return hsv;
+        TextView all = chip("全部分类 ▾", false, v -> showCategoryPicker(keepRetrieval));
+        all.setPadding(dp(12), dp(7), dp(12), dp(7));
+        all.setTypeface(Typeface.DEFAULT_BOLD);
+        all.setTextColor(BLUE);
+        all.setBackground(rounded(BLUE_SOFT, 18));
+        bar.addView(all);
+        TextView add = chip("＋", false, v -> promptNewCategory(null));
+        add.setContentDescription("新建分类");
+        bar.addView(add);
+        return bar;
+    }
+
+    private void selectCategory(String cat, boolean keepRetrieval) {
+        rememberCategory(cat);
+        if (keepRetrieval) {
+            groupFilter = cat;
+            listScrollPos.remove(cat); // top on switch
+            selectedIds.clear();
+            buildMainScreen(1);
+        } else openCategory(cat);
+    }
+
+    /** One-screen category picker: search + counts + recent first. */
+    private void showCategoryPicker(boolean keepRetrieval) {
+        Map<String, Integer> counts = Core.categoryCounts(items);
+        List<String> groups = Core.groupsOf(items, categories);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), dp(4));
+        final EditText search = new EditText(this);
+        search.setHint("搜索分类");
+        search.setSingleLine(true);
+        search.setBackground(rounded(BG, 12));
+        search.setPadding(dp(14), dp(10), dp(14), dp(10));
+        box.addView(search);
+        ScrollView sv = new ScrollView(this);
+        int listH = Math.min(dp(460),
+            (int) (getResources().getDisplayMetrics().heightPixels * 0.55f));
+        sv.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, listH));
+        final LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(0, dp(8), 0, dp(4));
+        sv.addView(list);
+        box.addView(sv);
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+        Runnable[] render = new Runnable[1];
+        render[0] = () -> {
+            list.removeAllViews();
+            List<String> ordered = Core.categoryPickerOrder(groups, counts,
+                recentCategories, search.getText().toString());
+            if (ordered.isEmpty()) {
+                TextView none = tv("没有符合的分类，换个关键词试试。", 14, GRAY);
+                none.setPadding(dp(8), dp(16), dp(8), dp(16));
+                list.addView(none);
+                return;
+            }
+            for (String g : ordered) {
+                final String cat = g;
+                boolean sel = cat.equals(groupFilter);
+                LinearLayout r = row();
+                r.setGravity(Gravity.CENTER_VERTICAL);
+                r.setPadding(dp(12), dp(10), dp(12), dp(10));
+                if (sel) r.setBackground(rounded(BLUE_SOFT, 12));
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+                rlp.setMargins(0, dp(2), 0, dp(2));
+                r.setLayoutParams(rlp);
+                TextView name = tv(cat, 15, sel ? BLUE : INK);
+                if (sel) name.setTypeface(Typeface.DEFAULT_BOLD);
+                name.setSingleLine(true);
+                name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                name.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+                r.addView(name);
+                if (recentCategories.contains(cat)
+                        && !"全部".equals(cat) && !"收藏".equals(cat)) {
+                    TextView badge = tv("最近", 11, GRAY);
+                    badge.setBackground(rounded(BG, 8));
+                    badge.setPadding(dp(6), dp(2), dp(6), dp(2));
+                    LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                    blp.setMargins(0, 0, dp(8), 0);
+                    badge.setLayoutParams(blp);
+                    r.addView(badge);
+                }
+                Integer n = counts.get(cat);
+                r.addView(tv("共" + (n == null ? 0 : n) + "篇", 13, GRAY));
+                if (sel) {
+                    TextView tick = tv("  ✓", 15, BLUE);
+                    tick.setTypeface(Typeface.DEFAULT_BOLD);
+                    r.addView(tick);
+                }
+                r.setOnClickListener(v -> {
+                    if (dlgRef[0] != null) dlgRef[0].dismiss();
+                    selectCategory(cat, keepRetrieval);
+                });
+                if (!"全部".equals(cat) && !"收藏".equals(cat))
+                    r.setOnLongClickListener(v -> {
+                        if (dlgRef[0] != null) dlgRef[0].dismiss();
+                        showCategoryMenu(cat);
+                        return true;
+                    });
+                pressable(r);
+                list.addView(r);
+            }
+        };
+        search.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            public void onTextChanged(CharSequence c, int a, int b, int d) {
+                render[0].run();
+            }
+            public void afterTextChanged(Editable e) {}
+        });
+        render[0].run();
+        AlertDialog dlg = new AlertDialog.Builder(this)
+            .setTitle("选择分类（共 " + groups.size() + " 个 · 长按可重命名/删除）")
+            .setView(box)
+            .setPositiveButton("＋ 新建分类", (d, w) -> promptNewCategory(null))
+            .setNegativeButton("取消", null)
+            .create();
+        dlgRef[0] = dlg;
+        dlg.show();
+    }
+
+    private List<String> loadRecentCategories() {
+        List<String> out = new ArrayList<>();
+        try {
+            for (Object o : Core.asList(Core.parseJson(
+                    prefs.getString("recent_categories_json", "[]")))) {
+                String g = Core.asStr(o).trim();
+                if (!g.isEmpty() && !out.contains(g)) out.add(g);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+    private void rememberCategory(String cat) {
+        recentCategories = Core.recentCategoriesUpdate(recentCategories, cat, 8);
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < recentCategories.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(Core.jsonStr(recentCategories.get(i)));
+        }
+        prefs.edit().putString("recent_categories_json",
+            sb.append(']').toString()).apply();
     }
 
     private void openCategory(String cat) {
+        rememberCategory(cat);
         groupFilter = cat;
         listScrollPos.remove(cat); // v0.27: switching category starts at top
         searchQuery = "";
@@ -1802,6 +1980,21 @@ public class MainActivity extends Activity {
         return c;
     }
 
+
+    /** v0.44: Chinese title line (only when cached + shown). */
+    private TextView titleZhLine(String zh, int sp) {
+        if (zh == null || zh.trim().isEmpty()
+                || !prefs.getBoolean("show_title_zh", true)) return null;
+        TextView v = tv(zh.trim(), sp, GRAY);
+        v.setMaxLines(2);
+        return v;
+    }
+    private String importedTitleZh(String audioUrl) {
+        for (Core.Item it : items)
+            if (audioUrl != null && audioUrl.equals(it.streamUrl))
+                return it.titleZh == null ? "" : it.titleZh;
+        return "";
+    }
     /** One material as a white card (home recent / learn lists). */
     private View itemCard(Core.Item it) {
         LinearLayout c = card();
@@ -1815,6 +2008,8 @@ public class MainActivity extends Activity {
         TextView t = tv((it.favorite ? "★ " : "") + it.title, 15, INK);
         t.setMaxLines(2);
         mid.addView(t);
+        TextView zhLine = titleZhLine(it.titleZh, 13);
+        if (zhLine != null) mid.addView(zhLine);
         mid.addView(tv(itemSubText(it), 12, GRAY));
         c.addView(mid);
         c.addView(tv(it.downloaded ? "▶" : "☁", 17, BLUE));
@@ -1835,7 +2030,8 @@ public class MainActivity extends Activity {
     private String itemSubText(Core.Item it) {
         StringBuilder sub = new StringBuilder(
             it.durationMs > 0 ? "时长 " + Core.fmtClock(it.durationMs)
-                : it.isCloud() && !it.downloaded ? "百度网盘 · 点开直接播放" : "时长 --:--");
+                : it.isCloud() && !it.downloaded ? "百度网盘 · 点开直接播放"
+                : it.isStream() && !it.downloaded ? it.source + " · 点开直接播放" : "时长 --:--");
         if (it.size > 0) sub.append(" | ").append(Core.fmtSize(it.size));
         if (it.playCount > 0) sub.append(" | 已听").append(it.playCount).append("次");
         sub.append(" | ").append(it.group);
@@ -1902,7 +2098,7 @@ public class MainActivity extends Activity {
         // playlist: resident search + quick filters (v0.10, for 1000+ item
         // categories). Typing filters in place without rebuilding the
         // screen, so the keyboard and focus stay put.
-        body.addView(categoryChips(true));
+        body.addView(categoryBar(true));
         body.addView(playlistSearchBar());
         HorizontalScrollView fhsv = new HorizontalScrollView(this);
         fhsv.setHorizontalScrollBarEnabled(false);
@@ -2182,7 +2378,7 @@ public class MainActivity extends Activity {
         searchCard.setGravity(Gravity.CENTER_VERTICAL);
         searchCard.setPadding(dp(14), dp(2), dp(6), dp(2));
         final EditText search = new EditText(this);
-        search.setHint("搜编号 / 关键词，如 170、170 dg");
+        search.setHint("搜索材料");
         search.setText(searchQuery);
         search.setSelection(search.getText().length());
         search.setSingleLine(true);
@@ -2423,7 +2619,7 @@ public class MainActivity extends Activity {
         List<String> labels = new ArrayList<>();
         labels.add(it.favorite ? "取消收藏" : "收藏");
         labels.add("移动到分类（当前：" + it.group + "）");
-        if (it.isCloud() && !it.downloaded) { labels.add("直接播放（流式）"); labels.add("下载到本地（离线）"); }
+        if ((it.isCloud() || it.isStream()) && !it.downloaded) { labels.add("直接播放（流式）"); labels.add("下载到本地（离线）"); }
         // v0.32: three distinct removals — clear download / clear
         // subtitles (both keep the entry) vs delete the entry itself.
         if (Core.canClearDownload(it)) labels.add("只删除已下载内容（保留条目）");
@@ -2438,7 +2634,10 @@ public class MainActivity extends Activity {
                 if (act.contains("收藏")) { it.favorite = !it.favorite; saveItems(); buildListScreen(); }
                 else if (act.startsWith("移动到分类")) showMoveToCategory(it);
                 else if (act.equals("直接播放（流式）")) openItem(it, false);
-                else if (act.equals("下载到本地（离线）")) downloadCloudItem(it, false);
+                else if (act.equals("下载到本地（离线）")) {
+                    if (it.isStream() && !it.isCloud()) downloadStreamItem(it, false);
+                    else downloadCloudItem(it, false);
+                }
                 else if (act.startsWith("只删除已下载内容")) {
                     Set<String> one = new HashSet<>();
                     one.add(it.id);
@@ -2889,6 +3088,8 @@ public class MainActivity extends Activity {
             TextView t = tv((it.favorite ? "★ " : "") + it.title, 16, INK);
             t.setMaxLines(2);
             mid.addView(t);
+            TextView zhLine = titleZhLine(it.titleZh, 13);
+            if (zhLine != null) mid.addView(zhLine);
             mid.addView(tv(itemSubText(it), 12, GRAY));
             LinearLayout tags = row();
             tags.setPadding(0, dp(5), 0, 0);
@@ -2947,10 +3148,19 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Leave the player: preview playback returns to the podcast list. */
+    private void leavePlayer() {
+        saveProgress();
+        if (previewReturnToPodcast && Core.isPreviewItem(currentItem)) {
+            previewReturnToPodcast = false;
+            showPodcasts();
+        } else buildMainScreen(navTab);
+    }
+
     // ---------- screen 2: player / study ----------
     private void buildPlayerScreen() {
         onPlayerScreen = true;
-        vocabScreen = 0;
+        vocabScreen = 0; podScreen = false;
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
@@ -2958,7 +3168,7 @@ public class MainActivity extends Activity {
         LinearLayout top = row();
         top.setBackgroundColor(Color.WHITE);
         top.setPadding(dp(6), dp(4), dp(6), dp(4));
-        Button back = toolBtn("‹", v -> { saveProgress(); buildMainScreen(navTab); });
+        Button back = toolBtn("‹", v -> leavePlayer());
         back.setTextSize(24);
         back.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         top.addView(back);
@@ -2994,7 +3204,11 @@ public class MainActivity extends Activity {
         sp2.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1));
         tabRow.addView(sp2);
         groupLabel = tv(currentItem == null ? "" : currentItem.group + "  ›", 13, GRAY);
-        groupLabel.setOnClickListener(v -> { saveProgress(); if (currentItem != null) openCategory(currentItem.group); });
+        groupLabel.setOnClickListener(v -> {
+            saveProgress();
+            if (Core.isPreviewItem(currentItem)) { leavePlayer(); return; }
+            if (currentItem != null) openCategory(currentItem.group);
+        });
         tabRow.addView(groupLabel);
         if (!isVideo) root.addView(tabRow); // video: added after videoBox
 
@@ -3011,7 +3225,15 @@ public class MainActivity extends Activity {
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setMaxLines(isVideo ? 1 : 2);
         if (isVideo) titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        titleView.setOnLongClickListener(v -> { showTitleZhMenu(); return true; });
         titleCol.addView(titleView);
+        titleZhView = tv("", 13, GRAY);
+        titleZhView.setMaxLines(isVideo ? 1 : 2);
+        if (isVideo) titleZhView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        titleZhView.setPadding(0, dp(2), 0, 0);
+        titleZhView.setOnClickListener(v -> showTitleZhMenu());
+        refreshTitleZhView();
+        titleCol.addView(titleZhView);
         statsView = tv(statsText(), 12, GRAY);
         statsView.setPadding(0, dp(4), 0, 0);
         if (isVideo) statsView.setVisibility(View.GONE); // v0.40 merged away
@@ -3701,11 +3923,13 @@ public class MainActivity extends Activity {
         String cacheKey = Core.sentenceCacheKey(cue.text);
         String cached = prefs.getString(cacheKey, "");
         if (!cached.isEmpty()) { setMarkdownBody(body, cached, 15.5f); return; }
-        if (translateSourceOffline() && "ready".equals(mtModelStateNow())) {
+        if (translateSourceOffline() && offlineModelReadyNow()) {
             setMarkdownBody(body, "正在离线翻译…", 15);
             io.execute(() -> {
                 List<String> out = runMtJobBlocking(
-                    java.util.Collections.singletonList(cue.text), null, () -> false);
+                    java.util.Collections.singletonList(cue.text),
+                    java.util.Collections.singletonList(prevCueText(cueIdx)),
+                    null, () -> false);
                 String zh = out == null || out.isEmpty() ? "" : out.get(0).trim();
                 ui.post(() -> {
                     if (!dlg.isShowing()) return;
@@ -3725,7 +3949,7 @@ public class MainActivity extends Activity {
         }
         if (prefs.getString("ai_key", "").isEmpty()) {
             setMarkdownBody(body, translateSourceOffline()
-                ? "这句还没有译文，离线翻译模型也还没下载。\n\n去「设置 → 离线翻译」下载模型（约119MB）后点中文行就能离线翻译。"
+                ? "这句还没有译文，离线翻译模型也还没下载。\n\n去「设置 → 离线翻译」下载 Hy-MT 模型（约440MB）或 OPUS-MT（约119MB）后点中文行就能离线翻译。"
                 : "这句还没有译文，也没有配置 AI 接口。\n\n去「设置」填好接口后点中文行就能翻译，或用「⋮」菜单导入中文译文字幕。", 15);
             LinearLayout r = row();
             r.addView(btn("去设置", v -> { dlg.dismiss(); showSettings(); }));
@@ -3762,7 +3986,9 @@ public class MainActivity extends Activity {
             ProgressDialog pd = progress("正在离线重新翻译本句…");
             io.execute(() -> {
                 List<String> out = runMtJobBlocking(
-                    java.util.Collections.singletonList(cue.text), pd, () -> false);
+                    java.util.Collections.singletonList(cue.text),
+                    java.util.Collections.singletonList(prevCueText(cueIdx)),
+                    pd, () -> false);
                 ui.post(() -> {
                     pd.dismiss();
                     String zh = out == null || out.isEmpty() ? "" : out.get(0).trim();
@@ -4011,11 +4237,11 @@ public class MainActivity extends Activity {
             }
         } else if (!requireAiKey("重新识别本句")) return;
         boolean localExists = !it.path.isEmpty() && new File(it.path).exists();
-        if (!localExists && !it.isCloud()) {
+        if (!localExists && !it.isCloud() && !it.isStream()) {
             toast("媒体文件不在手机上了，请重新导入");
             return;
         }
-        if (!localExists && prefs.getString("bd_access", "").isEmpty()) {
+        if (!localExists && it.isCloud() && prefs.getString("bd_access", "").isEmpty()) {
             toast("百度网盘授权已失效，请点「百度网盘」重新授权后再试");
             return;
         }
@@ -4028,7 +4254,7 @@ public class MainActivity extends Activity {
         ProgressDialog pd = new ProgressDialog(this);
         pd.setTitle("重新识别这一句");
         pd.setMessage(localExists ? "正在截取这一句的音频…"
-            : "正在从百度网盘下载文件（播放不受影响）…");
+            : it.isStream() && !it.isCloud() ? "正在下载素材文件（播放不受影响）…" : "正在从百度网盘下载文件（播放不受影响）…");
         pd.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
         pd.setMax(100);
         pd.setCancelable(true);
@@ -4206,8 +4432,12 @@ public class MainActivity extends Activity {
     private void openItemInner(Core.Item it, boolean resume) {
         playGen++;
         currentItem = it;
-        prefs.edit().putString("last_item", it.id).apply();
-        it.lastPlayedMs = System.currentTimeMillis(); saveItems();
+        maybeTranslateTitle(it, false);
+        if (!Core.isPreviewItem(it)) {
+            previewReturnToPodcast = false;
+            prefs.edit().putString("last_item", it.id).apply();
+            it.lastPlayedMs = System.currentTimeMillis(); saveItems();
+        }
         if ("sample".equals(it.id)) {
             loadCuesForItem(it);
             buildPlayerScreen();
@@ -4228,6 +4458,10 @@ public class MainActivity extends Activity {
         }
         if (it.isCloud()) {
             streamCloudItem(it, resume);
+            return;
+        }
+        if (it.isStream()) {
+            streamMaterialItem(it, resume);
             return;
         }
         loadCuesForItem(it);
@@ -4518,6 +4752,99 @@ public class MainActivity extends Activity {
             .setNegativeButton("取消", null).show();
     }
 
+    /** Stream a podcast episode (imported or preview) from its audio URL. */
+    private void streamMaterialItem(Core.Item it, boolean resume) {
+        streaming = true;
+        streamRetry = 0;
+        loadCuesForItem(it);
+        buildPlayerScreen();
+        setBuffering(true, "正在连接播客服务器…");
+        long startPos = resume ? it.lastPosMs : 0;
+        playMaterialStream(it, startPos, true);
+    }
+
+    private void playMaterialStream(Core.Item it, long startPosMs, boolean countPlay) {
+        try {
+            MediaPlayer mp = newPlayer();
+            java.util.Map<String, String> headers = new java.util.HashMap<>();
+            headers.put("User-Agent", "jingting-android/" + appVersionLabel());
+            mp.setDataSource(this, Uri.parse(it.streamUrl), headers);
+            configurePlayer(mp, startPosMs, countPlay, () -> {
+                long pos = it.lastPosMs;
+                try { if (prepared) pos = mp.getCurrentPosition(); } catch (Exception ignored) {}
+                if (streamRetry < 1) {
+                    streamRetry++;
+                    setBuffering(true, "连接中断，正在重试…");
+                    playMaterialStream(it, pos, false);
+                } else {
+                    materialStreamFailed(it, pos);
+                }
+            });
+            preparePlayerWhenReady(mp, it);
+        } catch (Exception e) {
+            materialStreamFailed(it, startPosMs);
+        }
+    }
+
+    private void materialStreamFailed(Core.Item it, long startPosMs) {
+        if (startPosMs > 0) {
+            it.lastPosMs = startPosMs;
+            if (!Core.isPreviewItem(it)) saveItems();
+        }
+        setBuffering(false, null);
+        prepared = false;
+        if (playBtn != null) playBtn.setText("▶");
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+            .setTitle("在线播放失败")
+            .setMessage(Core.podcastNetError("连接播客服务器", "音频流没能打开")
+                + "\n\n也可以把这一集下载到手机后播放（下载后也能离线听、生成字幕）。")
+            .setNeutralButton("重试在线播放", (d, w) -> streamMaterialItem(it, startPosMs > 0))
+            .setNegativeButton("取消", null);
+        if (Core.isPreviewItem(it)) {
+            b.setPositiveButton("导入后下载", (d, w) -> {
+                importPreviewingEpisode();
+                if (!Core.isPreviewItem(currentItem))
+                    downloadStreamItem(currentItem, startPosMs > 0);
+            });
+        } else {
+            b.setPositiveButton("下载后播放",
+                (d, w) -> downloadStreamItem(it, startPosMs > 0));
+        }
+        b.show();
+    }
+
+    /** Download an imported podcast episode to the phone (offline option). */
+    private void downloadStreamItem(Core.Item it, boolean resume) {
+        downloadCancelled = false;
+        ProgressDialog pd = new ProgressDialog(this);
+        pd.setTitle("下载单集");
+        pd.setMessage(it.title);
+        pd.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+        pd.setMax(100);
+        pd.setCancelable(true);
+        pd.setOnCancelListener(d -> downloadCancelled = true);
+        pd.show();
+        io.execute(() -> {
+            try {
+                ensureLocalFile(it, new DlProgress() {
+                    public boolean cancelled() { return downloadCancelled; }
+                    public void progress(int pct) { ui.post(() -> pd.setProgress(pct)); }
+                });
+                ui.post(() -> {
+                    pd.dismiss();
+                    saveItems();
+                    streaming = false;
+                    loadCuesForItem(it);
+                    buildPlayerScreen();
+                    playFile(new File(it.path), resume ? it.lastPosMs : 0);
+                });
+            } catch (Exception e) {
+                ui.post(() -> { pd.dismiss();
+                    toast("下载失败：" + e.getMessage()); buildListScreen(); });
+            }
+        });
+    }
+
     private void setBuffering(boolean on, String msg) {
         if (wordBar != null) wordBar.setText(on && msg != null ? "⏳ " + msg : gestureHintText());
         if (playBtn != null) playBtn.setText(on ? "⏳" : (isPlayingNow() ? "⏸" : "▶"));
@@ -4648,11 +4975,12 @@ public class MainActivity extends Activity {
     }
 
     private void saveCuesForItem() {
-        if (currentItem == null || "sample".equals(currentItem.id)) return;
+        if (currentItem == null || "sample".equals(currentItem.id)
+                || Core.isPreviewItem(currentItem)) return;
         saveCuesForItem(currentItem, cues);
     }
     private void saveCuesForItem(Core.Item it, List<Core.Cue> list) {
-        if (it == null || "sample".equals(it.id)) return;
+        if (it == null || "sample".equals(it.id) || Core.isPreviewItem(it)) return;
         if (list != null && !list.isEmpty()) markSubtitlesCleared(it, false);
         try {
             try (OutputStream os = new FileOutputStream(new File(subsDir(), it.id + ".en.srt"))) {
@@ -4839,9 +5167,11 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
             if (currentItem != null && playBaseMs == 0) {
                 currentItem.durationMs = p.getDuration();
-                if (countPlay) { currentItem.playCount++;
-                    currentItem.lastPlayedMs = System.currentTimeMillis(); }
-                saveItems();
+                if (!Core.isPreviewItem(currentItem)) {
+                    if (countPlay) { currentItem.playCount++;
+                        currentItem.lastPlayedMs = System.currentTimeMillis(); }
+                    saveItems();
+                }
             }
             if (seek != null) seek.setMax((int) Math.max(1, playerDurMs()));
             applySpeed();
@@ -4906,6 +5236,33 @@ public class MainActivity extends Activity {
             Thread.sleep(300);
             if (it.downloaded && !it.path.isEmpty() && new File(it.path).exists())
                 return new File(it.path);
+        }
+        if (it.isStream() && !it.isCloud()) {
+            // podcast stream item: direct audio URL, keyed by item id hash
+            long key = -(long) it.id.hashCode() - 1L;
+            while (downloadingFsIds.contains(key)) {
+                if (prog != null && prog.cancelled()) throw new Exception("已取消");
+                Thread.sleep(300);
+                if (it.downloaded && !it.path.isEmpty() && new File(it.path).exists())
+                    return new File(it.path);
+            }
+            if (!downloadingFsIds.add(key)) return ensureLocalFile(it, prog);
+            try {
+                String name = it.streamUrl;
+                int q = name.indexOf('?'); if (q > 0) name = name.substring(0, q);
+                name = name.substring(name.lastIndexOf('/') + 1);
+                if (name.isEmpty() || !name.contains(".")) name = it.id + ".mp3";
+                File out = downloadFromUrl(it.streamUrl, key, name, prog,
+                    "jingting-android/" + appVersionLabel());
+                it.path = out.getAbsolutePath();
+                it.size = out.length();
+                it.downloaded = true;
+                if (it.durationMs <= 0) it.durationMs = probeDuration(out);
+                saveItems();
+                return out;
+            } finally {
+                downloadingFsIds.remove(key);
+            }
         }
         if (!downloadingFsIds.add(it.cloudFsId)) return ensureLocalFile(it, prog);
         try {
@@ -4988,6 +5345,12 @@ public class MainActivity extends Activity {
 
     private void onTrackComplete() {
         saveProgress();
+        if (Core.isPreviewItem(currentItem)) {
+            if (playMode == Core.MODE_LOOP_ONE && onPlayerScreen)
+                streamMaterialItem(currentItem, false);
+            else if (playBtn != null) playBtn.setText("▶");
+            return;
+        }
         List<Core.Item> vis = visibleItems();
         int idx = currentItem == null ? -1 : vis.indexOf(currentItem);
         int next = Core.nextTrack(idx, vis.size(), playMode, Math.random());
@@ -4998,10 +5361,15 @@ public class MainActivity extends Activity {
             if (!currentItem.path.isEmpty() && new File(currentItem.path).exists())
                 playFile(new File(currentItem.path), 0);
             else if (currentItem.isCloud()) streamCloudItem(currentItem, false);
+            else if (currentItem.isStream()) streamMaterialItem(currentItem, false);
         } else if (playBtn != null) playBtn.setText("▶");
     }
 
     private void stepTrack(int dir) {
+        if (Core.isPreviewItem(currentItem)) {
+            toast("试听中：导入到材料库后可上下篇切换");
+            return;
+        }
         List<Core.Item> vis = visibleItems();
         if (vis.isEmpty() || currentItem == null) return;
         int idx = vis.indexOf(currentItem);
@@ -5070,7 +5438,10 @@ public class MainActivity extends Activity {
             return;
         }
         if (player == null || !prepared) {
-            if (currentItem != null && currentItem.isCloud()
+            if (currentItem != null && currentItem.isStream() && !currentItem.isCloud()
+                    && (currentItem.path.isEmpty() || !new File(currentItem.path).exists())) {
+                streamMaterialItem(currentItem, true);
+            } else if (currentItem != null && currentItem.isCloud()
                     && (currentItem.path.isEmpty() || !new File(currentItem.path).exists())) {
                 streamCloudItem(currentItem, true);
             } else if (currentItem != null && !currentItem.path.isEmpty()) {
@@ -5294,6 +5665,11 @@ public class MainActivity extends Activity {
     }
 
     private void saveProgress() {
+        if (Core.isPreviewItem(currentItem)) {
+            // preview position lives only on the temp item, never persisted
+            if (player != null && prepared) currentItem.lastPosMs = playerPosMs();
+            return;
+        }
         if (currentItem != null && player != null && prepared) {
             currentItem.lastPosMs = playerPosMs();
             saveItems();
@@ -5375,7 +5751,45 @@ public class MainActivity extends Activity {
             }).show();
     }
 
+    /** Preview episodes must be imported before subtitles/download stick. */
+    private void promptImportPreview(String feature) {
+        new AlertDialog.Builder(this).setTitle(feature)
+            .setMessage("这一集还在试听、没有导入材料库，字幕和进度没地方保存。\n\n"
+                + "先导入到分类「" + (currentItem == null ? "播客" : currentItem.group)
+                + "」，再生成字幕精听。")
+            .setPositiveButton("导入到材料库", (d, w) -> {
+                importPreviewingEpisode();
+                buildPlayerScreen();
+            })
+            .setNegativeButton("继续试听", null).show();
+    }
+
     private void showPlayerMenu() {
+        if (Core.isPreviewItem(currentItem)) {
+            new AlertDialog.Builder(this).setTitle("播客试听")
+                .setItems(new String[]{
+                    loopOne ? "关闭单句循环" : "开启单句循环",
+                    "导入到材料库",
+                    "导入并下载到本地（离线/AI字幕）",
+                    "返回播客单集列表",
+                    "设置",
+                    "使用说明"}, (d, which) -> {
+                    if (which == 0) {
+                        loopOne = !loopOne;
+                        toast(loopOne ? "单句循环已开" : "单句循环已关");
+                    } else if (which == 1) {
+                        importPreviewingEpisode();
+                        buildPlayerScreen();
+                    } else if (which == 2) {
+                        importPreviewingEpisode();
+                        if (!Core.isPreviewItem(currentItem))
+                            downloadStreamItem(currentItem, true);
+                    } else if (which == 3) leavePlayer();
+                    else if (which == 4) showSettings();
+                    else showHelp();
+                }).show();
+            return;
+        }
         new AlertDialog.Builder(this).setTitle("更多")
             .setItems(new String[]{
                 loopOne ? "关闭单句循环" : "开启单句循环",
@@ -5391,7 +5805,8 @@ public class MainActivity extends Activity {
                 "生词本",
                 "设置",
                 "使用说明",
-                currentItem != null && currentItem.isCloud() && !currentItem.downloaded
+                currentItem != null && (currentItem.isCloud() || currentItem.isStream())
+                        && !currentItem.downloaded
                     ? "下载到本地（离线/AI字幕）" : "已下载到本地"}, (d, which) -> {
                 if (which == 0) { loopOne = !loopOne; toast(loopOne ? "单句循环已开" : "单句循环已关"); }
                 else if (which == 1) {
@@ -5420,6 +5835,9 @@ public class MainActivity extends Activity {
                 else if (which == 10) showVocab();
                 else if (which == 11) showSettings();
                 else if (which == 12) showHelp();
+                else if (currentItem != null && currentItem.isStream()
+                        && !currentItem.isCloud() && !currentItem.downloaded)
+                    downloadStreamItem(currentItem, true);
                 else if (currentItem != null && currentItem.isCloud() && !currentItem.downloaded)
                     downloadCloudItem(currentItem, true);
                 else toast("这个材料已经在手机上了");
@@ -5460,7 +5878,7 @@ public class MainActivity extends Activity {
         int have = cues.size() - Core.missingTranslationIndexes(cues).size();
         new AlertDialog.Builder(this).setTitle("重新翻译全部")
             .setMessage("先清除这篇全部 " + have + " 句旧译文，再按当前"
-                + (translateSourceOffline() ? "离线翻译模型" : " AI 配置") + "逐句重新翻译"
+                + translateSourceLabel() + "逐句重新翻译"
                 + cues.size() + " 句？英文字幕保留，生成过程可取消（已完成部分保留）。")
             .setPositiveButton("清除并重新翻译", (d, w) -> {
                 clearTranslationsNow();
@@ -5592,6 +6010,7 @@ public class MainActivity extends Activity {
     }
 
     private void showSubtitleImportMenu() {
+        if (Core.isPreviewItem(currentItem)) { promptImportPreview("导入字幕"); return; }
         new AlertDialog.Builder(this).setTitle("导入字幕")
             .setItems(new String[]{"英文字幕 SRT/VTT/LRC", "中文译文字幕 SRT/VTT/LRC"}, (d, which) ->
                 pickFile(which == 0 ? REQ_SUB_EN : REQ_SUB_ZH, new String[]{"*/*"}))
@@ -5870,6 +6289,611 @@ public class MainActivity extends Activity {
                 ui.post(() -> { if (img.isAttachedToWindow()) img.setImageBitmap(bm); });
             } catch (Exception ignored) { /* gradient fallback stays */ }
         });
+    }
+
+    // ---------- v0.42: podcasts (Apple search + RSS, preview/import) ----------
+    // Replaces v0.41 free materials at the user's request. Episodes
+    // already imported then (e.g. BBC) are ordinary stream items and
+    // keep playing from the library; only the discovery UI changed.
+    private String podQuery = "";
+    private String podEpisodeQuery = "";
+    private boolean podLoading = false;
+    private String podError = "";
+    private List<Core.Podcast> podResults = new ArrayList<>();
+    private Core.Podcast podCurrent = null; // null: search screen
+    private List<Core.Episode> podEpisodes = new ArrayList<>();
+    private final Set<String> podSelected = new HashSet<>();
+    private int podGen = 0;
+    private boolean podScreen = false;
+    private boolean previewReturnToPodcast = false;
+    private TextView podSelView;
+    private static final int POD_EPISODE_RENDER_CAP = 200;
+
+    /** Home banner card under the quick grid (keeps the 3x2 grid intact). */
+    private View podcastBanner() {
+        LinearLayout c = card();
+        c.setOrientation(LinearLayout.HORIZONTAL);
+        c.setGravity(Gravity.CENTER_VERTICAL);
+        TextView icon = tv("♪", 21, Color.parseColor("#0E7490"));
+        icon.setTypeface(Typeface.DEFAULT_BOLD);
+        icon.setGravity(Gravity.CENTER);
+        icon.setBackground(rounded(Color.parseColor("#E0F5FA"), 14));
+        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        c.addView(icon);
+        LinearLayout mid = new LinearLayout(this);
+        mid.setOrientation(LinearLayout.VERTICAL);
+        mid.setPadding(dp(14), 0, dp(8), 0);
+        mid.setLayoutParams(new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView t = tv("播客", 16, INK);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        mid.addView(t);
+        mid.addView(tv("搜索英语播客 · 点单集直接试听 · 可导入材料库", 12, GRAY));
+        c.addView(mid);
+        c.addView(tv("›", 22, GRAY));
+        c.setOnClickListener(v -> showPodcasts());
+        pressable(c);
+        return c;
+    }
+
+    private void showPodcasts() {
+        onPlayerScreen = false;
+        podScreen = true;
+        LinearLayout root = subScreenRoot("播客", () -> {
+            if (podCurrent != null) {
+                podCurrent = null; podSelected.clear(); showPodcasts();
+            } else { podScreen = false; buildMainScreen(0); }
+        });
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        if (podCurrent == null) buildPodcastSearch(body);
+        else buildPodcastEpisodes(body);
+        ScrollView sv = scrollOf(body);
+        sv.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        root.addView(sv);
+        if (podCurrent != null) {
+            LinearLayout bar = row();
+            bar.setPadding(dp(16), dp(8), dp(16), dp(10));
+            bar.setBackgroundColor(Color.WHITE);
+            podSelView = tv("已选 " + podSelected.size() + " 集", 14, GRAY);
+            podSelView.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            bar.addView(podSelView);
+            Button imp = toolBtn("导入所选", v -> importSelectedPodcast());
+            imp.setTextColor(Color.WHITE);
+            imp.setTypeface(Typeface.DEFAULT_BOLD);
+            imp.setBackground(rounded(BLUE, 12));
+            imp.setPadding(dp(18), dp(10), dp(18), dp(10));
+            bar.addView(imp);
+            root.addView(bar);
+        }
+        if (currentItem != null) root.addView(miniPlayerBar());
+        setContentView(root);
+    }
+
+    private void buildPodcastSearch(LinearLayout body) {
+        // search row (Apple iTunes podcast search, no key)
+        LinearLayout searchCard = card();
+        searchCard.setOrientation(LinearLayout.HORIZONTAL);
+        searchCard.setGravity(Gravity.CENTER_VERTICAL);
+        searchCard.setPadding(dp(14), dp(2), dp(6), dp(2));
+        final EditText search = new EditText(this);
+        search.setHint("搜播客，如 BBC / English learning");
+        search.setText(podQuery);
+        search.setSingleLine(true);
+        search.setBackgroundColor(Color.TRANSPARENT);
+        search.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        search.setLayoutParams(new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Runnable doSearch = () -> {
+            String q = search.getText().toString().trim();
+            if (q.isEmpty()) { toast("先输入播客名或关键词"); return; }
+            podQuery = q;
+            loadPodcastSearch(q);
+        };
+        search.setOnEditorActionListener((v, actionId, ev) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) { doSearch.run(); return true; }
+            return false;
+        });
+        searchCard.addView(search);
+        Button go = toolBtn("搜索", v -> doSearch.run());
+        go.setTextColor(BLUE);
+        go.setTypeface(Typeface.DEFAULT_BOLD);
+        go.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        searchCard.addView(go);
+        body.addView(searchCard);
+
+        // preset English-learning searches, wrapped two per row
+        TextView presetTitle = tv("英语学习播客快捷搜索", 13, GRAY);
+        presetTitle.setPadding(dp(16), dp(8), dp(16), dp(2));
+        body.addView(presetTitle);
+        for (int i = 0; i < Core.PODCAST_QUICK_SEARCHES.length; i += 2) {
+            LinearLayout r = row();
+            r.setPadding(dp(12), 0, dp(12), 0);
+            for (int j = i; j < Math.min(i + 2, Core.PODCAST_QUICK_SEARCHES.length); j++) {
+                final String term = Core.PODCAST_QUICK_SEARCHES[j];
+                TextView t = chip(term, term.equals(podQuery), v -> {
+                    podQuery = term;
+                    loadPodcastSearch(term);
+                });
+                t.setSingleLine(true);
+                t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                t.setTextSize(12.5f);
+                t.setPadding(dp(6), dp(7), dp(6), dp(7));
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+                clp.setMargins(dp(4), dp(4), dp(4), dp(4));
+                t.setLayoutParams(clp);
+                r.addView(t);
+            }
+            body.addView(r);
+        }
+
+        // paste an RSS subscription URL
+        LinearLayout rssCard = card();
+        rssCard.setOrientation(LinearLayout.HORIZONTAL);
+        rssCard.setGravity(Gravity.CENTER_VERTICAL);
+        rssCard.setPadding(dp(14), dp(2), dp(6), dp(2));
+        final EditText rss = new EditText(this);
+        rss.setHint("粘贴 RSS 订阅链接");
+        rss.setSingleLine(true);
+        rss.setBackgroundColor(Color.TRANSPARENT);
+        rss.setImeOptions(EditorInfo.IME_ACTION_GO);
+        rss.setLayoutParams(new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Runnable openRss = () -> {
+            String url = Core.normalizeFeedUrlInput(rss.getText().toString());
+            if (url.isEmpty()) {
+                toast("没认出 RSS 链接，粘贴完整的 https://… 订阅地址试试");
+                return;
+            }
+            Core.Podcast pc = new Core.Podcast();
+            pc.feedUrl = url;
+            pc.name = "RSS 订阅";
+            openPodcast(pc);
+        };
+        rss.setOnEditorActionListener((v, actionId, ev) -> {
+            if (actionId == EditorInfo.IME_ACTION_GO) { openRss.run(); return true; }
+            return false;
+        });
+        rssCard.addView(rss);
+        Button paste = toolBtn("粘贴", v -> {
+            try {
+                ClipboardManager cm = (ClipboardManager)
+                    getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null && cm.hasPrimaryClip()
+                        && cm.getPrimaryClip().getItemCount() > 0) {
+                    CharSequence text = cm.getPrimaryClip().getItemAt(0)
+                        .coerceToText(this);
+                    if (text != null) rss.setText(text.toString().trim());
+                }
+            } catch (Exception ignored) {}
+        });
+        paste.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        rssCard.addView(paste);
+        Button open = toolBtn("打开订阅", v -> openRss.run());
+        open.setTextColor(BLUE);
+        open.setTypeface(Typeface.DEFAULT_BOLD);
+        open.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        rssCard.addView(open);
+        body.addView(rssCard);
+
+        if (podLoading) {
+            LinearLayout c = card();
+            c.addView(tv("⏳ 正在搜索播客…", 15, GRAY));
+            body.addView(c);
+        } else if (!podError.isEmpty()) {
+            body.addView(podcastErrorCard(() -> {
+                if (!podQuery.isEmpty()) loadPodcastSearch(podQuery);
+                else { podError = ""; showPodcasts(); }
+            }));
+        } else if (podResults.isEmpty()) {
+            LinearLayout c = card();
+            c.addView(tv(podQuery.isEmpty()
+                ? "点上方快捷词，或搜索播客名；也可以粘贴 RSS 订阅链接。\n"
+                    + "进播客后点任意单集直接试听（不入库），勾选可导入材料库精听。"
+                : "没搜到「" + podQuery + "」，换个关键词试试。", 14, GRAY));
+            body.addView(c);
+        }
+        for (Core.Podcast pc : podResults) body.addView(podcastRow(pc));
+    }
+
+    private View podcastErrorCard(Runnable retry) {
+        LinearLayout c = card();
+        c.addView(tv(podError, 14, Color.parseColor("#B3261E")));
+        Button b = toolBtn("重试", v -> retry.run());
+        b.setTextColor(BLUE);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        c.addView(b);
+        return c;
+    }
+
+    private View podcastRow(Core.Podcast pc) {
+        LinearLayout c = card();
+        c.setOrientation(LinearLayout.HORIZONTAL);
+        c.setGravity(Gravity.CENTER_VERTICAL);
+        c.addView(materialCoverView(pc.artworkUrl, pc.name, 56));
+        LinearLayout mid = new LinearLayout(this);
+        mid.setOrientation(LinearLayout.VERTICAL);
+        mid.setPadding(dp(12), 0, dp(8), 0);
+        mid.setLayoutParams(new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView t = tv(pc.name, 15, INK);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setMaxLines(2);
+        mid.addView(t);
+        StringBuilder meta = new StringBuilder();
+        if (!pc.author.isEmpty()) meta.append(pc.author);
+        if (!pc.genre.isEmpty()) {
+            if (meta.length() > 0) meta.append(" · ");
+            meta.append(pc.genre);
+        }
+        if (pc.episodeCount > 0) {
+            if (meta.length() > 0) meta.append(" · ");
+            meta.append("共 ").append(pc.episodeCount).append(" 集");
+        }
+        if (meta.length() > 0) {
+            TextView m = tv(meta.toString(), 12, GRAY);
+            m.setMaxLines(1);
+            m.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            mid.addView(m);
+        }
+        c.addView(mid);
+        c.addView(tv("›", 22, GRAY));
+        c.setOnClickListener(v -> openPodcast(pc));
+        pressable(c);
+        return c;
+    }
+
+    private void buildPodcastEpisodes(LinearLayout body) {
+        Core.Podcast pc = podCurrent;
+        LinearLayout head = card();
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(materialCoverView(pc.artworkUrl, pc.name, 52));
+        LinearLayout mid = new LinearLayout(this);
+        mid.setOrientation(LinearLayout.VERTICAL);
+        mid.setPadding(dp(12), 0, dp(8), 0);
+        mid.setLayoutParams(new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView t = tv(pc.name, 16, INK);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setMaxLines(2);
+        mid.addView(t);
+        mid.addView(tv((pc.author.isEmpty() ? "" : pc.author + " · ")
+            + "共 " + podEpisodes.size() + " 集 · 点单集试听，勾选导入", 12, GRAY));
+        head.addView(mid);
+        TextView back = tv("‹ 返回搜索", 14, BLUE);
+        back.setTypeface(Typeface.DEFAULT_BOLD);
+        back.setOnClickListener(v -> {
+            podCurrent = null; podSelected.clear(); showPodcasts();
+        });
+        pressable(back);
+        head.addView(back);
+        body.addView(head);
+
+        // filter episodes by title (local, no network)
+        LinearLayout filterCard = card();
+        filterCard.setOrientation(LinearLayout.HORIZONTAL);
+        filterCard.setGravity(Gravity.CENTER_VERTICAL);
+        filterCard.setPadding(dp(14), dp(2), dp(6), dp(2));
+        final EditText filter = new EditText(this);
+        filter.setHint("按标题过滤单集");
+        filter.setText(podEpisodeQuery);
+        filter.setSingleLine(true);
+        filter.setBackgroundColor(Color.TRANSPARENT);
+        filter.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        filter.setLayoutParams(new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Runnable doFilter = () -> {
+            podEpisodeQuery = filter.getText().toString().trim();
+            showPodcasts();
+        };
+        filter.setOnEditorActionListener((v, actionId, ev) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) { doFilter.run(); return true; }
+            return false;
+        });
+        filterCard.addView(filter);
+        Button go = toolBtn("过滤", v -> doFilter.run());
+        go.setTextColor(BLUE);
+        go.setTypeface(Typeface.DEFAULT_BOLD);
+        go.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        filterCard.addView(go);
+        body.addView(filterCard);
+
+        if (podLoading) {
+            LinearLayout c = card();
+            c.addView(tv("⏳ 正在加载单集…", 15, GRAY));
+            body.addView(c);
+            return;
+        }
+        if (!podError.isEmpty()) {
+            body.addView(podcastErrorCard(() -> openPodcast(pc)));
+            return;
+        }
+        List<Core.Episode> eps = Core.filterEpisodes(podEpisodes, podEpisodeQuery);
+        if (eps.isEmpty()) {
+            LinearLayout c = card();
+            c.addView(tv(podEpisodeQuery.isEmpty()
+                ? "这个播客暂时没有可播放的单集。"
+                : "没有符合「" + podEpisodeQuery + "」的单集。", 14, GRAY));
+            body.addView(c);
+            return;
+        }
+        int shown = Math.min(eps.size(), POD_EPISODE_RENDER_CAP);
+        for (int i = 0; i < shown; i++) body.addView(episodeRow(pc, eps.get(i)));
+        if (eps.size() > shown) {
+            TextView more = tv("共 " + eps.size() + " 集，先显示前 " + shown
+                + " 集，用上方过滤找更早的单集。", 12, GRAY);
+            more.setGravity(Gravity.CENTER);
+            more.setPadding(dp(16), dp(10), dp(16), dp(10));
+            body.addView(more);
+        }
+    }
+
+    private void loadPodcastSearch(String term) {
+        final int gen = ++podGen;
+        podLoading = true;
+        podError = "";
+        showPodcasts();
+        io.execute(() -> {
+            try {
+                String json = httpGet(Core.itunesSearchUrl(term));
+                List<Core.Podcast> done = Core.parseItunesPodcasts(json);
+                ui.post(() -> {
+                    if (gen != podGen) return;
+                    podLoading = false;
+                    podResults = done;
+                    if (podScreen && podCurrent == null) showPodcasts();
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    if (gen != podGen) return;
+                    podLoading = false;
+                    podResults = new ArrayList<>();
+                    podError = Core.podcastNetError("搜索播客",
+                        e.getMessage() == null
+                            ? e.getClass().getSimpleName() : e.getMessage());
+                    if (podScreen && podCurrent == null) showPodcasts();
+                });
+            }
+        });
+    }
+
+    private void openPodcast(Core.Podcast pc) {
+        podCurrent = pc;
+        podSelected.clear();
+        podEpisodeQuery = "";
+        podEpisodes = new ArrayList<>();
+        final int gen = ++podGen;
+        podLoading = true;
+        podError = "";
+        showPodcasts();
+        io.execute(() -> {
+            try {
+                String xml = httpGet(pc.feedUrl);
+                Core.Feed feed = Core.parseRssFeed(xml);
+                List<Core.Episode> eps = new ArrayList<>();
+                for (Core.Episode e : feed.episodes) if (e.isAudio()) eps.add(e);
+                if (eps.isEmpty())
+                    throw new Exception("这个订阅里没有可播放的单集（可能不是播客 RSS）");
+                ui.post(() -> {
+                    if (gen != podGen) return;
+                    podLoading = false;
+                    // RSS paste: adopt the feed's own title/author/cover
+                    if (!feed.title.isEmpty()
+                            && ("RSS 订阅".equals(pc.name) || pc.name.isEmpty()))
+                        pc.name = feed.title;
+                    if (pc.author.isEmpty()) pc.author = feed.author;
+                    if (pc.artworkUrl.isEmpty()) pc.artworkUrl = feed.coverUrl;
+                    podEpisodes = eps;
+                    if (podScreen && podCurrent == pc) showPodcasts();
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    if (gen != podGen) return;
+                    podLoading = false;
+                    podError = Core.podcastNetError("加载单集",
+                        e.getMessage() == null
+                            ? e.getClass().getSimpleName() : e.getMessage());
+                    if (podScreen && podCurrent == pc) showPodcasts();
+                });
+            }
+        });
+    }
+
+    /** Podcast cover: letter placeholder + async remote image. */
+    private View materialCoverView(String coverUrl, String name, int sizeDp) {
+        FrameLayout box = new FrameLayout(this);
+        box.setLayoutParams(new LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)));
+        box.setClipToOutline(true);
+        box.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override public void getOutline(View view, android.graphics.Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(12));
+            }
+        });
+        TextView letter = coverView(name, sizeDp, sizeDp, 16);
+        letter.setLayoutParams(new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        box.addView(letter);
+        if (coverUrl != null && coverUrl.startsWith("http")) {
+            ImageView img = new ImageView(this);
+            img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            img.setClickable(false);
+            img.setFocusable(false);
+            img.setTag(coverUrl);
+            box.addView(img, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            coverIo.execute(() -> {
+                try {
+                    byte[] data = httpGetBytesCapped(coverUrl, 2 * 1024 * 1024, null);
+                    Bitmap bm = data == null ? null : decodeCoverBytes(data);
+                    if (bm != null) ui.post(() -> {
+                        if (coverUrl.equals(img.getTag()) && img.isAttachedToWindow())
+                            img.setImageBitmap(scaleCoverThumb(bm));
+                    });
+                } catch (Exception ignored) {}
+            });
+        }
+        return box;
+    }
+
+    private View episodeRow(Core.Podcast pc, Core.Episode e) {
+        boolean imported = Core.streamUrlExists(items, e.audioUrl);
+        boolean previewing = Core.isPreviewItem(currentItem)
+            && e.audioUrl.equals(currentItem.streamUrl);
+        LinearLayout c = card();
+        c.setOrientation(LinearLayout.HORIZONTAL);
+        c.setGravity(Gravity.CENTER_VERTICAL);
+        c.setPadding(dp(12), dp(10), dp(12), dp(10));
+        CheckBox cb = new CheckBox(this);
+        cb.setChecked(podSelected.contains(e.audioUrl));
+        cb.setEnabled(!imported);
+        cb.setOnCheckedChangeListener((btn, checked) -> {
+            if (checked) podSelected.add(e.audioUrl);
+            else podSelected.remove(e.audioUrl);
+            if (podSelView != null)
+                podSelView.setText("已选 " + podSelected.size() + " 集");
+        });
+        c.addView(cb);
+        c.addView(materialCoverView(
+            e.coverUrl.isEmpty() ? pc.artworkUrl : e.coverUrl, pc.name, 48));
+        LinearLayout mid = new LinearLayout(this);
+        mid.setOrientation(LinearLayout.VERTICAL);
+        mid.setPadding(dp(12), 0, dp(6), 0);
+        mid.setLayoutParams(new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView t = tv((previewing ? "▶ " : "") + e.title, 15, INK);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setMaxLines(2);
+        mid.addView(t);
+        TextView zhLine = titleZhLine(importedTitleZh(e.audioUrl), 13);
+        if (zhLine != null) mid.addView(zhLine);
+        StringBuilder meta = new StringBuilder();
+        if (e.durationMs > 0) meta.append(Core.fmtClock(e.durationMs));
+        if (e.dateMs > 0) {
+            if (meta.length() > 0) meta.append(" · ");
+            meta.append(new java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US)
+                .format(new java.util.Date(e.dateMs)));
+        }
+        if (e.size > 0) {
+            if (meta.length() > 0) meta.append(" · ");
+            meta.append(Core.fmtSize(e.size));
+        }
+        if (previewing) {
+            if (meta.length() > 0) meta.append(" · ");
+            meta.append("试听中");
+        }
+        if (meta.length() > 0) mid.addView(tv(meta.toString(), 12, GRAY));
+        c.addView(mid);
+        if (imported) {
+            TextView badge = tv("已导入", 12, Color.parseColor("#1E9E6A"));
+            badge.setTypeface(Typeface.DEFAULT_BOLD);
+            badge.setBackground(rounded(Color.parseColor("#E6F7EE"), 10));
+            badge.setPadding(dp(8), dp(4), dp(8), dp(4));
+            c.addView(badge);
+        } else {
+            TextView imp = tv("导入", 13, BLUE);
+            imp.setTypeface(Typeface.DEFAULT_BOLD);
+            imp.setPadding(dp(8), dp(6), dp(4), dp(6));
+            imp.setOnClickListener(v -> importPodcastEpisodes(
+                java.util.Collections.singletonList(e)));
+            pressable(imp);
+            c.addView(imp);
+        }
+        // Tap = play now: imported episodes open the library entry (keeps
+        // progress/subtitles); others preview as a temporary item that
+        // is never added to the library.
+        c.setOnClickListener(v -> previewEpisode(pc, e));
+        pressable(c);
+        return c;
+    }
+
+    private void previewEpisode(Core.Podcast pc, Core.Episode e) {
+        for (Core.Item it : items) {
+            if (e.audioUrl.equals(it.streamUrl)) {
+                previewReturnToPodcast = false;
+                openItem(it, false);
+                return;
+            }
+        }
+        previewReturnToPodcast = true;
+        openItem(Core.previewItem(pc.name, e, System.currentTimeMillis()), false);
+        toast("试听中，未导入材料库；回播客页点「导入」可入库精听");
+    }
+
+    private void importSelectedPodcast() {
+        if (podSelected.isEmpty()) { toast("先勾选要导入的单集"); return; }
+        List<Core.Episode> picked = new ArrayList<>();
+        for (Core.Episode e : podEpisodes)
+            if (podSelected.contains(e.audioUrl)) picked.add(e);
+        importPodcastEpisodes(picked);
+    }
+
+    private void importPodcastEpisodes(List<Core.Episode> eps) {
+        if (podCurrent == null) return;
+        String group = podCurrent.name;
+        int added = Core.importEpisodes(items, "播客", group, eps,
+            System.currentTimeMillis());
+        for (Core.Episode e : eps) podSelected.remove(e.audioUrl);
+        if (added > 0) {
+            ensureCategory(group);
+            saveItems();
+            // Previewing an episode that just got imported: hand playback
+            // over to the library entry so progress/subtitles stick.
+            if (Core.isPreviewItem(currentItem)) {
+                for (Core.Item it : items) {
+                    if (it.streamUrl.equals(currentItem.streamUrl)) {
+                        currentItem = it;
+                        previewReturnToPodcast = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (added > 0) for (Core.Item it : items)
+            if (group.equals(it.group)) maybeTranslateTitle(it, false);
+        toast(added > 0
+            ? "已导入 " + added + " 集到分类「" + group + "」，点开即可流式播放"
+            : "所选单集都已经导入过了");
+        showPodcasts();
+    }
+
+    /** Import the currently previewing episode (from player / failure). */
+    private void importPreviewingEpisode() {
+        if (!Core.isPreviewItem(currentItem)) return;
+        Core.Episode e = new Core.Episode();
+        e.title = currentItem.title;
+        e.audioUrl = currentItem.streamUrl;
+        e.mime = "audio/mpeg";
+        e.coverUrl = currentItem.coverUrl;
+        e.transcriptUrl = currentItem.transcriptUrl;
+        e.durationMs = currentItem.durationMs;
+        e.size = currentItem.size;
+        e.dateMs = currentItem.dateMs;
+        String group = currentItem.group;
+        int added = Core.importEpisodes(items, "播客", group,
+            java.util.Collections.singletonList(e), System.currentTimeMillis());
+        if (added > 0) {
+            ensureCategory(group);
+            saveItems();
+            for (Core.Item it : items) {
+                if (it.streamUrl.equals(e.audioUrl)) {
+                    long pos = currentItem.lastPosMs;
+                    currentItem = it;
+                    currentItem.lastPosMs = pos;
+                    previewReturnToPodcast = false;
+                    prefs.edit().putString("last_item", it.id).apply();
+                    break;
+                }
+            }
+            toast("已导入到分类「" + group + "」");
+        } else toast("这一集已经在材料库里了");
     }
 
     // ----- vocab list screen -----
@@ -6221,7 +7245,7 @@ public class MainActivity extends Activity {
         for (Core.Item it : items)
             if (it.id.equals(e.sourceItemId)) { target = it; break; }
         if (target == null) { toast("原材料不在材料库里了"); return; }
-        vocabScreen = 0;
+        vocabScreen = 0; podScreen = false;
         pendingJumpMs = e.cueStartMs;
         openItem(target, false);
         // cues may already be loaded synchronously (local file)
@@ -7550,7 +8574,7 @@ public class MainActivity extends Activity {
         offline.addView(tv("SenseVoiceSmall 本地模型（中英日韩粤、带标点、逐词时间戳），"
             + "下载约 240MB 到 App 私有目录后断网可用、不需 API Key、不限文件大小；"
             + "仅支持 arm64-v8a 设备。自动中文译文按下方「译文来源」生成"
-            + "（遵循「AI字幕后自动生成译文」开关）；译文来源切到离线翻译并下载模型后，"
+            + "（遵循「AI字幕后自动生成译文」开关）；译文来源切到离线翻译并下载模型、后，"
             + "转录+翻译全程断网可用。"
             + "预计 1 分钟音频约数秒到十几秒（视手机性能）。", 12, GRAY));
         offlineStatusView = tv("", 13, INK);
@@ -7577,23 +8601,32 @@ public class MainActivity extends Activity {
         refreshOfflineStatus();
         body.addView(offline);
 
-        // v0.30: offline translation card (OPUS-MT en->zh, local, free)
+        // v0.30: offline translation card; v0.44 sources: cloud/offline only.
         LinearLayout mt = card();
         mt.addView(settingsCardTitle("离线翻译（本地·免费）"));
-        mt.addView(tv("译文来源（「AI译文」/自动译文/重新翻译按此生成；离线翻译逐句对应、不会错位）", 13, GRAY));
-        final String[] translateSource = {prefs.getString("translate_source",
-            Core.TRANSLATE_SOURCE_CLOUD)};
+        mt.addView(tv("译文来源（「AI译文」/自动译文/重新翻译/标题译题按此生成；离线逐句对应、不会错位）", 13, GRAY));
+        final String[] translateSource = {Core.normalizeTranslateSource(
+            prefs.getString("translate_source", Core.TRANSLATE_SOURCE_CLOUD))};
         LinearLayout mtSourceRow = row();
         mtSourceRow.setPadding(0, dp(6), 0, dp(2));
         final TextView mtCloudChip = chip("云端 AI", false, null);
         final TextView mtOfflineChip = chip("离线翻译", false, null);
+        for (TextView c : new TextView[]{mtCloudChip, mtOfflineChip}) {
+            c.setTextSize(12.5f);
+            c.setPadding(dp(10), dp(7), dp(10), dp(7));
+            c.setSingleLine(true);
+        }
         final Runnable[] paintMtSource = new Runnable[1];
         paintMtSource[0] = () -> {
-            boolean off = Core.TRANSLATE_SOURCE_OFFLINE.equals(translateSource[0]);
-            mtCloudChip.setBackground(rounded(off ? BG : BLUE, 18));
-            mtCloudChip.setTextColor(off ? INK : Color.WHITE);
-            mtOfflineChip.setBackground(rounded(off ? BLUE : BG, 18));
-            mtOfflineChip.setTextColor(off ? Color.WHITE : INK);
+            String src = translateSource[0];
+            mtCloudChip.setBackground(rounded(
+                Core.TRANSLATE_SOURCE_CLOUD.equals(src) ? BLUE : BG, 18));
+            mtCloudChip.setTextColor(
+                Core.TRANSLATE_SOURCE_CLOUD.equals(src) ? Color.WHITE : INK);
+            mtOfflineChip.setBackground(rounded(
+                Core.TRANSLATE_SOURCE_OFFLINE.equals(src) ? BLUE : BG, 18));
+            mtOfflineChip.setTextColor(
+                Core.TRANSLATE_SOURCE_OFFLINE.equals(src) ? Color.WHITE : INK);
         };
         mtCloudChip.setOnClickListener(v -> {
             translateSource[0] = Core.TRANSLATE_SOURCE_CLOUD;
@@ -7607,17 +8640,73 @@ public class MainActivity extends Activity {
             prefs.edit().putString("translate_source",
                 Core.TRANSLATE_SOURCE_OFFLINE).apply();
             paintMtSource[0].run();
-            toast("ready".equals(mtModelStateNow())
+            toast(offlineModelReadyNow()
                 ? "译文来源已切换为离线翻译（本地·免费）"
                 : "译文来源已切换为离线翻译，请先下载下方模型");
         });
         pressable(mtCloudChip); pressable(mtOfflineChip);
         mtSourceRow.addView(mtCloudChip); mtSourceRow.addView(mtOfflineChip);
-        mt.addView(mtSourceRow);
+        HorizontalScrollView mtSourceScroll = new HorizontalScrollView(this);
+        mtSourceScroll.setHorizontalScrollBarEnabled(false);
+        mtSourceScroll.addView(mtSourceRow);
+        mt.addView(mtSourceScroll);
         paintMtSource[0].run();
-        mt.addView(tv("OPUS-MT 英译中本地模型，下载约 119MB 到 App 私有目录后断网可用、"
-            + "不需 API Key；与离线转录搭配可全程离线生成双语字幕。"
-            + "逐句翻译，日常对话质量够用，长难句不如云端大模型自然；仅支持 arm64-v8a 设备。", 12, GRAY));
+        mt.addView(tv("离线翻译模型（二选一，默认 Hy-MT；已下载的 OPUS-MT 不会被删，"
+            + "Hy-MT 没下载时自动用 OPUS-MT）", 13, GRAY));
+        final String[] offlineEngine = {offlineEnginePref()};
+        LinearLayout engineRow = row();
+        engineRow.setPadding(0, dp(6), 0, dp(2));
+        final TextView hymtChip = chip("Hy-MT（推荐·约440MB）", false, null);
+        final TextView opusChip = chip("OPUS-MT（约119MB）", false, null);
+        for (TextView c : new TextView[]{hymtChip, opusChip}) {
+            c.setTextSize(12.5f);
+            c.setPadding(dp(10), dp(7), dp(10), dp(7));
+            c.setSingleLine(true);
+        }
+        final Runnable[] paintEngine = new Runnable[1];
+        paintEngine[0] = () -> {
+            boolean hymt = Core.OFFLINE_ENGINE_HYMT.equals(offlineEngine[0]);
+            hymtChip.setBackground(rounded(hymt ? BLUE : BG, 18));
+            hymtChip.setTextColor(hymt ? Color.WHITE : INK);
+            opusChip.setBackground(rounded(hymt ? BG : BLUE, 18));
+            opusChip.setTextColor(hymt ? INK : Color.WHITE);
+        };
+        hymtChip.setOnClickListener(v -> {
+            offlineEngine[0] = Core.OFFLINE_ENGINE_HYMT;
+            prefs.edit().putString("offline_mt_engine",
+                Core.OFFLINE_ENGINE_HYMT).apply();
+            paintEngine[0].run();
+            toast("ready".equals(hymtModelStateNow())
+                ? "离线翻译模型已切换为 Hy-MT"
+                : "离线翻译模型已切换为 Hy-MT，请先下载下方模型（约440MB）");
+        });
+        opusChip.setOnClickListener(v -> {
+            offlineEngine[0] = Core.OFFLINE_ENGINE_OPUS;
+            prefs.edit().putString("offline_mt_engine",
+                Core.OFFLINE_ENGINE_OPUS).apply();
+            paintEngine[0].run();
+            toast("离线翻译模型已切换为 OPUS-MT");
+        });
+        pressable(hymtChip); pressable(opusChip);
+        engineRow.addView(hymtChip); engineRow.addView(opusChip);
+        mt.addView(engineRow);
+        paintEngine[0].run();
+        mt.addView(tv("腾讯 Hy-MT1.5-1.8B 1.25bit 本地翻译模型，下载约 440MB 后断网可用、"
+            + "不需 API Key，逐句带上一句上下文翻译，效果明显好于 OPUS-MT；"
+            + "与离线转录搭配可全程离线生成双语字幕。仅支持 arm64-v8a 设备，"
+            + "逐句速度取决于手机性能，长时间翻译可能发热。Powered by Tencent HY。", 12, GRAY));
+        hymtStatusView = tv("", 13, INK);
+        hymtStatusView.setPadding(0, dp(8), 0, dp(4));
+        mt.addView(hymtStatusView);
+        LinearLayout hymtBtnRow = row();
+        hymtDownloadBtn = btn("下载 Hy-MT（约440MB）", v -> confirmDownloadHymtModel());
+        Button hymtDeleteBtn = btn("删除 Hy-MT", v -> confirmDeleteHymtModel());
+        hymtBtnRow.addView(hymtDownloadBtn);
+        hymtBtnRow.addView(hymtDeleteBtn);
+        mt.addView(hymtBtnRow);
+        refreshHymtStatus();
+        mt.addView(tv("OPUS-MT 英译中本地模型（旧模型，保留可选），下载约 119MB 后断网可用；"
+            + "逐句翻译，日常对话质量够用，长难句和专有名词较弱。", 12, GRAY));
         mtStatusView = tv("", 13, INK);
         mtStatusView.setPadding(0, dp(8), 0, dp(4));
         mt.addView(mtStatusView);
@@ -7831,12 +8920,14 @@ public class MainActivity extends Activity {
             + "- 点「本地导入」选手机音视频，或点「百度网盘」授权后浏览（先在「设置」填百度开放平台 AppKey/SecretKey）\n"
             + "- 网盘里点任意文件夹可 **批量导入此文件夹**（含子文件夹），分类名默认是文件夹名可改；只登记云端条目不下载，点开某篇直接在线播放，同目录同名字幕自动配对\n"
             + "- 长按分类卡片可重命名/删除分类；长按条目或点卡片右侧「⋮」可收藏、移动到分类、下载离线、只删除已下载内容（保留条目）、清除字幕内容（保留条目）、刷新封面、删除条目\n"
+            + "- 首页「播客」可搜索英语播客（有 BBC/VOA 等快捷词）或粘贴 RSS 订阅链接；进播客点任意单集直接**试听**（不进材料库），勾选或点「导入」把单集导入材料库（分类=播客名、自动去重），导入后可下载、生成双语字幕精听。播客服务器多在境外，大陆直连不通时会有明确提示\n"
+            + "- 分类太多时点「**全部分类 ▾**」一屏选：可搜索分类、看篇数、最近用的排前面（首页和我听一致），不用再横滑找\n"
             + "- 播放列表右上角「批量管理」可多选、全选，底部三种操作分开：**删除所选条目**（从材料库移除，可选同时删 App 内本地文件和字幕）、**清除所选下载**（只删已下载文件释放空间，条目保留恢复云端直播）、**清除所选字幕**（只清英+中字幕清屏，条目和下载保留）、**刷新所选封面**（逐个重新提取封面，带进度可取消）；封面没拉到的条目也可长按单篇「刷新封面」，文件本身无封面会明确提示；操作前都会确认并写清影响范围，**不会删百度网盘原文件，也不会删手机里的本地原文件**\n\n"
             + "### 大分类找材料\n\n"
             + "播放列表顶部搜索框输入编号或关键词即实时过滤（如 `170`、`170 dg`，空格分隔多关键词），纯编号时该编号的篇目排最前，按键盘搜索键定位并高亮；下方可按全部状态/未听/已听/收藏/已下载快捷筛选（后缀用搜索框搜，如 `170 dg`），搜索与筛选只作用于当前分类，批量管理全选也只选搜索结果；列表滚动位置按分类记住，返回时恢复。点「⇅ 推荐排序」打开排序面板：推荐排序按课号数值排列、同课的 dg/pb/rv/pr 聚在一起，也可按时间/标题/最近播放排序，面板顶部编号范围（1~40、41~80…）点选快速定位，排序选择会被记住。\n\n"
             + "## 字幕\n\n"
             + "播放页点「＋字幕」导入英文或中文译文 SRT/VTT/LRC，译文按时间自动对齐；没有字幕时在「设置」填好 AI 接口（大陆网络可选硅基流动/阿里云百炼/智谱GLM，均国内直连，可先「测试连接」），点 **AI字幕** 自动生成英文字幕并同步生成中文译文（单文件上限约 25MB，百炼转录单文件最长约 5 分钟且时间戳真实，智谱转录付费且单次≤30秒不适合整篇，设置里可关自动译文）。已有英文字幕没译文时，点顶栏「AI译文」或任意一句「暂无译文」即可补齐，不用重新转录。\n\n"
-            + "**离线转录（本地·免费）**：设置 → 离线转录先下载约 240MB 的 SenseVoiceSmall 模型（建议 WiFi，支持断点续传），把字幕来源切到「离线转录」后点 **AI字幕**，或在播放页「⋮」菜单单次选「离线生成字幕」——断网、无 Key 也能生成带逐词时间戳的英文字幕，不限文件大小（仅 arm64 设备）；中文译文按「译文来源」生成：云端走已配置的对话模型；切到「离线翻译」并在设置下载约 119MB 的 OPUS-MT 模型后，转录+翻译全程断网、无 Key 也能生成双语字幕，逐句对应不会错位。\n\n"
+            + "**离线转录（本地·免费）**：设置 → 离线转录先下载约 240MB 的 SenseVoiceSmall 模型（建议 WiFi，支持断点续传），把字幕来源切到「离线转录」后点 **AI字幕**，或在播放页「⋮」菜单单次选「离线生成字幕」——断网、无 Key 也能生成带逐词时间戳的英文字幕，不限文件大小（仅 arm64 设备）；中文译文按「译文来源」生成：云端走已配置的对话模型；切到「离线翻译」并在设置下载 Hy-MT 模型（约 440MB，效果更好；旧 OPUS-MT 约 119MB 保留可选）后，转录+翻译全程断网、无 Key 也能生成双语字幕，逐句对应不会错位；英文标题下方会自动显示中文译题（长按标题可重新翻译）。\n\n"
             + "**免费性质**：硅基流动长期免费（限流，对话可选免费翻译专用 Hunyuan-MT-7B）；智谱GLM 对话 glm-4.7-flash 长期免费（限流，需实名）；百炼新用户免费额度 90 天、到期默认收费（建议开「免费额度用完即停」，地域华北2·北京）；Groq 长期免费但需科学上网。\n\n"
             + "AI字幕会自动断成 **一句一段**：长段按句子/从句切分、碎片合并，转录几乎没有标点时用对话模型补标点断句（设置「播放与字幕」里可关「AI 智能断句」）。已有字幕断句不理想时，播放页「⋮」菜单点 **重新断句（一句一段）**，被切分句子的译文会被清除，之后点「AI译文」补齐。译文错位或不满意时，「⋮」菜单可 **清除译文（只清中文）**、**清除字幕内容（英+中清屏，条目保留）** 或 **重新翻译全部**，长按中文行还能 **重新翻译本句**。单句识别错了（截断/多句合并）点译文后浅灰 **✎**：可 **重新识别本句**（只截这一句音频按当前字幕来源重识别并重新翻译，合并句会自动拆开）、**手动修正** 英文/译文、**拆分本句** 或 **合并下一句**，保存即回存字幕。设置里的模型快捷选项按服务商区分：硅基流动、阿里云百炼、智谱GLM、Groq 各显示自己的转录/对话模型，手动改 Base URL 会自动切换。**四家 API 配置分别保存**：在每家下面各填一次 Key 保存，之后点上方服务商切换就自动载入那家的地址、Key 和模型，保存设置后该家生效，切换不会把一家的 Key 带到另一家。译文生成为每批 15 句、3 路并发，限流（429）时自动指数退避并降并发重试。\n\n"
             + "## 精听\n\n"
@@ -8488,14 +9579,19 @@ public class MainActivity extends Activity {
     /** Download a dlink to the media dir (temp file, renamed when complete). Blocking; io only. */
     private File downloadFromUrl(String link, long fsId, String name, DlProgress prog)
             throws Exception {
+        return downloadFromUrl(link, fsId, name, prog, "pan.baidu.com");
+    }
+    private File downloadFromUrl(String link, long fsId, String name, DlProgress prog,
+            String userAgent) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(link).openConnection();
         c.setConnectTimeout(20000); c.setReadTimeout(120000);
         c.setInstanceFollowRedirects(true);
-        c.setRequestProperty("User-Agent", "pan.baidu.com");
+        c.setRequestProperty("User-Agent", userAgent);
         int code = c.getResponseCode();
         if (code >= 400) {
             invalidateDlink(fsId); // stale link: next attempt fetches a fresh one
-            throw new Exception("下载 HTTP " + code + "（链接可能过期或账号限速）");
+            throw new Exception("下载 HTTP " + code
+                + (fsId > 0 ? "（链接可能过期或账号限速）" : "（素材服务器拒绝或链接失效）"));
         }
         long total = c.getContentLengthLong();
         File out = new File(mediaDir(),
@@ -8639,6 +9735,7 @@ public class MainActivity extends Activity {
     }
 
     private void runAiTranscription() {
+        if (Core.isPreviewItem(currentItem)) { promptImportPreview("AI字幕"); return; }
         if (Core.SUBTITLE_SOURCE_OFFLINE.equals(
                 prefs.getString("subtitle_source", Core.SUBTITLE_SOURCE_CLOUD)))
             runOfflineTranscription();
@@ -8658,7 +9755,7 @@ public class MainActivity extends Activity {
         // v0.23: videos are transcribed from their extracted audio track,
         // so the 25MB upload cap applies to the audio, not the video file.
         boolean isVideo = isVideoItem(it);
-        String plan = Core.transcriptionPlan(localExists, it.isCloud(),
+        String plan = Core.transcriptionPlan(localExists, it.isCloud() || it.isStream(),
             isVideo ? 0 : knownSize);
         if ("too_big".equals(plan)) {
             toast("文件约 " + (knownSize / 1048576)
@@ -8669,7 +9766,8 @@ public class MainActivity extends Activity {
             toast("媒体文件不在手机上了，请重新导入");
             return;
         }
-        if ("download".equals(plan) && prefs.getString("bd_access", "").isEmpty()) {
+        if ("download".equals(plan) && it.isCloud()
+                && prefs.getString("bd_access", "").isEmpty()) {
             toast("百度网盘授权已失效，请点「百度网盘」重新授权后再生成字幕");
             return;
         }
@@ -8677,7 +9775,7 @@ public class MainActivity extends Activity {
         ProgressDialog pd = new ProgressDialog(this);
         pd.setTitle("AI 字幕");
         pd.setMessage("download".equals(plan)
-            ? "正在从百度网盘下载文件（播放不受影响）…" : "生成英文字幕…");
+            ? it.isStream() && !it.isCloud() ? "正在下载素材文件（播放不受影响）…" : "正在从百度网盘下载文件（播放不受影响）…" : "生成英文字幕…");
         pd.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
         pd.setMax(100);
         pd.setCancelable(true);
@@ -8790,7 +9888,7 @@ public class MainActivity extends Activity {
             });
             return;
         }
-        if (translateSourceOffline() && !"ready".equals(mtModelStateNow())) {
+        if (translateSourceOffline() && !offlineModelReadyNow()) {
             ui.post(() -> {
                 pd.dismiss();
                 toast("英文字幕已生成；离线翻译模型还没下载，中文译文未生成，"
@@ -8800,7 +9898,8 @@ public class MainActivity extends Activity {
             });
             return;
         }
-        if (!translateSourceOffline() && (prefs.getString("ai_key", "").isEmpty()
+        if (!translateSourceOffline()
+                && (prefs.getString("ai_key", "").isEmpty()
                 || prefs.getString("ai_chat_model", "").trim().isEmpty())) {
             ui.post(() -> {
                 pd.dismiss();
@@ -8840,11 +9939,121 @@ public class MainActivity extends Activity {
     }
 
 
+
+    // ---------- v0.44: title translation ----------
+    private final java.util.Set<String> titleZhInFlight =
+        java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private void refreshTitleZhView() {
+        if (titleZhView == null) return;
+        String zh = currentItem == null || currentItem.titleZh == null
+            ? "" : currentItem.titleZh.trim();
+        boolean show = !zh.isEmpty() && prefs.getBoolean("show_title_zh", true);
+        titleZhView.setText(zh);
+        titleZhView.setVisibility(show ? View.VISIBLE : View.GONE);
+    }
+    private void showTitleZhMenu() {
+        final Core.Item it = currentItem;
+        if (it == null || !Core.titleHasLatin(it.title)) return;
+        boolean shown = prefs.getBoolean("show_title_zh", true);
+        String[] opts = {"重新翻译标题", shown ? "隐藏中文译题" : "显示中文译题"};
+        new AlertDialog.Builder(this).setTitle(it.title)
+            .setItems(opts, (d, w) -> {
+                if (w == 0) {
+                    prefs.edit().putBoolean("show_title_zh", true).apply();
+                    maybeTranslateTitle(it, true);
+                    toast("正在翻译标题…");
+                } else {
+                    prefs.edit().putBoolean("show_title_zh", !shown).apply();
+                    refreshTitleZhView();
+                }
+            }).show();
+    }
+    /** Auto-fill Chinese title in background; never blocks playback. */
+    private void maybeTranslateTitle(Core.Item it, boolean force) {
+        if (it == null || "sample".equals(it.id)) return;
+        if (!Core.titleHasLatin(it.title)) return;
+        if (!force && !Core.needsTitleTranslation(it.title, it.titleZh)) return;
+        if (!titleZhInFlight.add(it.id + "|" + it.title)) return;
+        io.execute(() -> {
+            String zh = "";
+            try { zh = translateTitleBlocking(it.title); }
+            catch (Exception ignored) {}
+            titleZhInFlight.remove(it.id + "|" + it.title);
+            if (!Core.titleTranslationOk(it.title, zh)) {
+                if (force) ui.post(() -> toast(
+                    "标题翻译失败，保留英文标题（检查译文来源/模型/Key）"));
+                return;
+            }
+            it.titleZh = zh;
+            if (!Core.isPreviewItem(it)) saveItems();
+            final String doneZh = zh;
+            ui.post(() -> {
+                if (currentItem == it) refreshTitleZhView();
+                if (force) toast("标题已翻译：" + doneZh);
+            });
+        });
+    }
+    /** Current translate source first, other available source as fallback. */
+    private String translateTitleBlocking(String title) throws Exception {
+        boolean offlineFirst = translateSourceOffline();
+        for (int k = 0; k < 2; k++) {
+            boolean useOffline = k == 0 ? offlineFirst : !offlineFirst;
+            try {
+                if (useOffline) {
+                    if (!offlineModelReadyNow()) continue;
+                    List<String> out = runMtJobBlocking(
+                        java.util.Collections.singletonList(title),
+                        java.util.Collections.singletonList(""),
+                        null, () -> false);
+                    String zh = Core.cleanTitleTranslation(
+                        out == null || out.isEmpty() ? "" : out.get(0));
+                    if (Core.titleTranslationOk(title, zh)) return zh;
+                } else {
+                    String model = prefs.getString("ai_chat_model", "").trim();
+                    if (prefs.getString("ai_key", "").isEmpty()
+                            || model.isEmpty()) continue;
+                    String content = chatOnce(model,
+                        "把英文标题翻译成简洁自然的中文标题，只输出译文一行，不要解释、不要引号。保留期号/编号。",
+                        title, null, () -> false);
+                    String zh = Core.cleanTitleTranslation(content);
+                    if (Core.titleTranslationOk(title, zh)) return zh;
+                }
+            } catch (Exception e) {
+                if (k == 1) throw e;
+            }
+        }
+        return "";
+    }
+
     // ---------- v0.30: offline translation (OPUS-MT en->zh) ----------
-    private boolean translateSourceOffline() {
-        return Core.TRANSLATE_SOURCE_OFFLINE.equals(
+    private String translateSource() {
+        return Core.normalizeTranslateSource(
             prefs.getString("translate_source", Core.TRANSLATE_SOURCE_CLOUD));
     }
+    private boolean translateSourceOffline() {
+        return Core.TRANSLATE_SOURCE_OFFLINE.equals(translateSource());
+    }
+    private String translateSourceLabel() {
+        if (translateSourceOffline())
+            return Core.OFFLINE_ENGINE_HYMT.equals(effectiveOfflineEngineNow())
+                ? "离线翻译（Hy-MT）" : "离线翻译模型";
+        return " AI 配置";
+    }
+    /** User's offline engine pick (Hy-MT default since v0.43). */
+    private String offlineEnginePref() {
+        return Core.normalizeOfflineEngine(
+            prefs.getString("offline_mt_engine", Core.OFFLINE_ENGINE_HYMT));
+    }
+    /** Engine that will actually run (falls back to downloaded model). */
+    private String effectiveOfflineEngineNow() {
+        return Core.effectiveOfflineEngine(offlineEnginePref(),
+            "ready".equals(hymtModelStateNow()),
+            "ready".equals(mtModelStateNow()));
+    }
+    private boolean offlineModelReadyNow() {
+        return !effectiveOfflineEngineNow().isEmpty();
+    }
+
     private File mtDir() {
         File d = new File(getFilesDir(), "models/opus-mt-en-zh");
         d.mkdirs();
@@ -8867,10 +10076,11 @@ public class MainActivity extends Activity {
     }
     /** Guide to download instead of failing when the MT model is absent. */
     private boolean requireMtModel(String feature) {
-        if ("ready".equals(mtModelStateNow())) return true;
+        if (offlineModelReadyNow()) return true;
         new AlertDialog.Builder(this).setTitle(feature + "（离线翻译）")
-            .setMessage("译文来源是离线翻译，但 OPUS-MT 模型还没下载"
-                + "（约119MB，建议连 WiFi）。下载后断网也能逐句翻译，不用 API Key。")
+            .setMessage("译文来源是离线翻译，但模型还没下载：Hy-MT 效果更好"
+                + "（约440MB），OPUS-MT 更小（约119MB），建议连 WiFi 下载。"
+                + "下载后断网也能逐句翻译，不用 API Key。")
             .setPositiveButton("去下载", (d, w) -> showSettings())
             .setNegativeButton("取消", null).show();
         return false;
@@ -9003,16 +10213,284 @@ public class MainActivity extends Activity {
         return null;
     }
 
+    // ---------- v0.43: Hy-MT offline translation (llama.cpp) ----------
+    private File hymtDir() {
+        File d = new File(getFilesDir(), "models/hy-mt");
+        d.mkdirs();
+        return d;
+    }
+    private File hymtModelFile() { return new File(hymtDir(), Core.HYMT_MODEL_FILE); }
+    private long hymtPartBytes() {
+        File part = new File(hymtDir(), Core.HYMT_MODEL_FILE + ".part");
+        return part.exists() ? part.length() : 0;
+    }
+    private String hymtModelStateNow() {
+        return Core.hymtModelState(hymtModelFile().length(), hymtPartBytes());
+    }
+    private void refreshHymtStatus() {
+        if (hymtStatusView == null) return;
+        String state = hymtModelStateNow();
+        String text;
+        if (!isArm64Device())
+            text = "Hy-MT 状态：本机不是 arm64-v8a 设备，不支持";
+        else if (hymtDownloading)
+            text = "Hy-MT 状态：下载中…（进度见弹窗，可取消后断点续传）";
+        else if ("ready".equals(state))
+            text = "Hy-MT 状态：已下载（约 440MB），可断网离线翻译（效果明显好于 OPUS-MT）";
+        else if ("corrupt".equals(state))
+            text = "Hy-MT 状态：文件损坏（大小不符），请点「重新下载」";
+        else if ("partial".equals(state))
+            text = "Hy-MT 状态：已下载一部分（约 " + Math.max(1, hymtPartBytes() / 1048576)
+                + "MB / 440MB），点下载可断点续传";
+        else
+            text = "Hy-MT 状态：未下载（约 440MB，建议连 WiFi）";
+        hymtStatusView.setText(text);
+        if (hymtDownloadBtn != null) {
+            hymtDownloadBtn.setEnabled(isArm64Device() && !hymtDownloading);
+            hymtDownloadBtn.setText("ready".equals(state) ? "Hy-MT 已下载"
+                : "corrupt".equals(state) ? "重新下载 Hy-MT"
+                : "partial".equals(state) ? "继续下载 Hy-MT（共约440MB）"
+                : "下载 Hy-MT（约440MB）");
+        }
+    }
+    private void confirmDownloadHymtModel() {
+        if (!isArm64Device()) { toast("本机不是 arm64-v8a 设备，Hy-MT 不支持"); return; }
+        if (hymtDownloading) { toast("Hy-MT 模型正在下载中"); return; }
+        if ("ready".equals(hymtModelStateNow())) { toast("Hy-MT 模型已下载"); return; }
+        new AlertDialog.Builder(this).setTitle("下载 Hy-MT 离线翻译模型")
+            .setMessage("下载腾讯 Hy-MT1.5-1.8B 1.25bit 本地模型，大小约 440MB"
+                + "（461,860,704 字节），到 App 私有目录（优先国内镜像 hf-mirror，"
+                + "失败自动切 huggingface；支持断点续传，取消后再次下载会接着下）。"
+                + "建议连 WiFi 并预留约 500MB 空间。下载完成后断网也能免费翻译，"
+                + "效果明显好于 OPUS-MT；逐句翻译速度取决于手机性能，可能会发热。")
+            .setPositiveButton("开始下载（约440MB）", (d, w) -> startHymtModelDownload())
+            .setNegativeButton("取消", null).show();
+    }
+    private void startHymtModelDownload() {
+        hymtDownloading = true;
+        hymtDownloadCancelled = false;
+        refreshHymtStatus();
+        ProgressDialog pd = new ProgressDialog(this);
+        pd.setTitle("下载 Hy-MT 模型（约440MB）");
+        pd.setMessage("正在连接下载源…");
+        pd.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+        pd.setMax(100);
+        pd.setCancelable(true);
+        pd.setOnCancelListener(d -> hymtDownloadCancelled = true);
+        pd.show();
+        io.execute(() -> {
+            try {
+                downloadModelFile(hymtDir(), Core.HYMT_MODEL_FILE,
+                    Core.HYMT_MODEL_BYTES, Core.hymtDownloadUrls(), 0,
+                    Core.HYMT_MODEL_BYTES, () -> hymtDownloadCancelled, pd);
+                if (!"ready".equals(hymtModelStateNow()))
+                    throw new Exception("模型文件大小校验不通过，请删除后重新下载");
+                ui.post(() -> { if (pd.isShowing()) pd.setMessage("下载完成，正在校验模型完整性…"); });
+                if (!verifyHymtSha()) {
+                    hymtModelFile().delete();
+                    throw new Exception("模型文件完整性校验不通过（下载内容损坏），"
+                        + "已删除，请重新点下载");
+                }
+                ui.post(() -> {
+                    pd.dismiss();
+                    toast("Hy-MT 模型已下载完成，离线翻译将默认用它逐句翻译");
+                });
+            } catch (Exception e) {
+                final String msg = e.getMessage() == null ? String.valueOf(e) : e.getMessage();
+                ui.post(() -> {
+                    pd.dismiss();
+                    if (hymtDownloadCancelled || msg.contains("已取消"))
+                        toast("已取消下载，已下部分保留，再次点下载可断点续传");
+                    else
+                        new AlertDialog.Builder(this).setTitle("Hy-MT 模型下载失败")
+                            .setMessage(msg + "\n\n已下载部分已保留，检查网络后再次点下载"
+                                + "可断点续传（会自动尝试 hf-mirror 与 huggingface 两个源）。")
+                            .setPositiveButton("知道了", null).show();
+                });
+            } finally {
+                hymtDownloading = false;
+                ui.post(this::refreshHymtStatus);
+            }
+        });
+    }
+    private void confirmDeleteHymtModel() {
+        if (hymtDownloading) { toast("Hy-MT 模型正在下载，先取消下载再删除"); return; }
+        if ("missing".equals(hymtModelStateNow())) { toast("还没有下载 Hy-MT 模型"); return; }
+        new AlertDialog.Builder(this).setTitle("删除 Hy-MT 模型")
+            .setMessage("删除本地 Hy-MT 模型（约 440MB）释放空间？之后离线翻译"
+                + "会改用已下载的 OPUS-MT（若有），或需重新下载；云端译文不受影响。")
+            .setPositiveButton("删除", (d, w) -> {
+                hymtModelFile().delete();
+                new File(hymtDir(), Core.HYMT_MODEL_FILE + ".part").delete();
+                prefs.edit().remove("hymt_sha_verified").apply();
+                refreshHymtStatus();
+                toast("Hy-MT 模型已删除");
+            })
+            .setNegativeButton("取消", null).show();
+    }
+    /** SHA-256 verify Hy-MT file once per (size,mtime) stamp. */
+    private boolean verifyHymtSha() {
+        File f = hymtModelFile();
+        String stamp = f.length() + ":" + f.lastModified();
+        if (stamp.equals(prefs.getString("hymt_sha_verified", ""))) return true;
+        try {
+            if (!Core.hymtSha256Ok(sha256Hex(f))) return false;
+        } catch (Exception e) {
+            return false;
+        }
+        prefs.edit().putString("hymt_sha_verified", stamp).apply();
+        return true;
+    }
+
     /**
-     * Run one OPUS-MT job in the ":offline" process and block the calling
+     * Hy-MT variant of the offline job: same ":offline" process protocol,
+     * input lines carry the previous cue as reference context. A native
+     * crash/OOM keeps the finished prefix (result file is rewritten per
+     * sentence) instead of losing the whole batch.
+     */
+    private List<String> runHyMtJobBlocking(List<String> texts, List<String> contexts,
+            ProgressDialog pd, java.util.function.BooleanSupplier cancelled) {
+        mtJobError = "";
+        if (!verifyHymtSha()) {
+            mtJobError = "Hy-MT 模型完整性校验不通过，请到「设置 → 离线翻译」重新下载";
+            return null;
+        }
+        final int gen = ++mtGen;
+        final File inputFile = new File(getFilesDir(), "hymt_input.txt");
+        final File resultFile = new File(getFilesDir(), "hymt_result.txt");
+        try (FileOutputStream os = new FileOutputStream(inputFile, false)) {
+            for (int i = 0; i < texts.size(); i++) {
+                String ctx = contexts != null && i < contexts.size()
+                    && contexts.get(i) != null ? contexts.get(i) : "";
+                os.write((Core.mtEscapeLine(texts.get(i).replace('\t', ' '))
+                    + "\t" + Core.mtEscapeLine(ctx.replace('\t', ' ')) + "\n")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            os.getFD().sync();
+        } catch (Exception e) {
+            mtJobError = "写入翻译任务失败：" + e.getMessage();
+            return null;
+        }
+        resultFile.delete();
+        final java.util.concurrent.CountDownLatch latch =
+            new java.util.concurrent.CountDownLatch(1);
+        final boolean[] finished = {false};
+        final Messenger replyMessenger = new Messenger(new Handler(Looper.getMainLooper()) {
+            @Override public void handleMessage(Message msg) {
+                Bundle data = msg.getData();
+                if (data == null || data.getInt("gen", -1) != gen || finished[0]) return;
+                if (msg.what == OfflineService.MSG_PROGRESS) {
+                    if (pd != null && pd.isShowing()) {
+                        pd.setIndeterminate(false);
+                        pd.setMax(data.getInt("total", texts.size()));
+                        pd.setProgress(data.getInt("done", 0));
+                        pd.setMessage("Hy-MT 离线翻译 " + data.getInt("done", 0)
+                            + "/" + data.getInt("total", texts.size()) + " 句…");
+                    }
+                } else if (msg.what == OfflineService.MSG_DONE) {
+                    finished[0] = true;
+                    latch.countDown();
+                } else if (msg.what == OfflineService.MSG_ERROR) {
+                    finished[0] = true;
+                    mtJobError = data.getString("message", "未知错误");
+                    latch.countDown();
+                }
+            }
+        });
+        mtConn = new ServiceConnection() {
+            @Override public void onServiceConnected(ComponentName name, IBinder service) {
+                mtMessenger = new Messenger(service);
+                try {
+                    Message m = Message.obtain(null, OfflineService.MSG_HYMT_START);
+                    Bundle data = new Bundle();
+                    data.putInt("gen", gen);
+                    data.putString("input", inputFile.getAbsolutePath());
+                    data.putString("result", resultFile.getAbsolutePath());
+                    data.putString("model", hymtModelFile().getAbsolutePath());
+                    m.setData(data);
+                    m.replyTo = replyMessenger;
+                    mtMessenger.send(m);
+                } catch (RemoteException e) {
+                    if (!finished[0]) {
+                        finished[0] = true;
+                        mtJobError = "无法启动离线翻译进程：" + e.getMessage();
+                        latch.countDown();
+                    }
+                }
+            }
+            @Override public void onServiceDisconnected(ComponentName name) {
+                mtMessenger = null;
+                if (finished[0] || gen != mtGen) return;
+                finished[0] = true;
+                mtJobError = "Hy-MT 离线翻译进程异常退出（原生层崩溃或被系统回收内存），"
+                    + "App 本身没有闪退，已完成部分保留，可改用 OPUS-MT/云端";
+                latch.countDown();
+            }
+            @Override public void onBindingDied(ComponentName name) {
+                onServiceDisconnected(name);
+            }
+        };
+        boolean bound;
+        try {
+            bound = bindService(new Intent(this, OfflineService.class),
+                mtConn, Context.BIND_AUTO_CREATE);
+        } catch (Throwable t) {
+            bound = false;
+        }
+        if (!bound) {
+            mtJobError = "无法启动离线翻译进程，请改用云端译文";
+            return null;
+        }
+        try {
+            boolean cancelSent = false;
+            while (!latch.await(300, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                if (cancelled.getAsBoolean() && !cancelSent && mtMessenger != null) {
+                    cancelSent = true;
+                    try {
+                        mtMessenger.send(Message.obtain(null,
+                            OfflineService.MSG_HYMT_CANCEL));
+                    } catch (RemoteException ignored) {}
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            mtJobError = "已取消";
+        } finally {
+            try { unbindService(mtConn); } catch (Throwable ignored) {}
+            mtConn = null;
+            mtMessenger = null;
+        }
+        List<String> out = new ArrayList<>();
+        try (BufferedReader br = new BufferedReader(new java.io.InputStreamReader(
+                new FileInputStream(resultFile),
+                java.nio.charset.StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) out.add(Core.mtUnescapeLine(line));
+        } catch (Exception ignored) {}
+        if (out.isEmpty() && !mtJobError.isEmpty()) return null;
+        while (out.size() < texts.size()) out.add("");
+        return out;
+    }
+
+    /** Previous cue's English as Hy-MT reference context ("" if none). */
+    private String prevCueText(int cueIdx) {
+        if (cues == null || cueIdx <= 0 || cueIdx > cues.size()) return "";
+        String t = cues.get(cueIdx - 1).text;
+        return t == null ? "" : t.replace('\t', ' ');
+    }
+
+    /**
+     * Run one offline-translation job (Hy-MT or OPUS-MT) in ":offline" and block the calling
      * io thread until done/cancelled. Returns translations aligned with
      * texts ("" for unfinished/failed lines), or null on hard failure
      * (mtJobError set). Progress dialog updated per sentence.
      */
-    private List<String> runMtJobBlocking(List<String> texts, ProgressDialog pd,
-            java.util.function.BooleanSupplier cancelled) {
+    private List<String> runMtJobBlocking(List<String> texts, List<String> contexts,
+            ProgressDialog pd, java.util.function.BooleanSupplier cancelled) {
         mtJobError = "";
         if (texts.isEmpty()) return new ArrayList<>();
+        if (Core.OFFLINE_ENGINE_HYMT.equals(effectiveOfflineEngineNow()))
+            return runHyMtJobBlocking(texts, contexts, pd, cancelled);
         String bad = verifyMtSha();
         if (bad != null) {
             mtJobError = "离线翻译模型文件 " + bad + " 完整性校验不通过，请到「设置 → 离线翻译」重新下载";
@@ -9143,14 +10621,20 @@ public class MainActivity extends Activity {
             java.util.function.BooleanSupplier cancelled) {
         TranslateResult r = new TranslateResult();
         r.total = missing.size();
-        if (!"ready".equals(mtModelStateNow())) {
-            r.error = "离线翻译模型还没下载，去「设置 → 离线翻译」下载后重试";
+        if (!offlineModelReadyNow()) {
+            r.error = "离线翻译模型还没下载，去「设置 → 离线翻译」下载 Hy-MT（约440MB）"
+                + "或 OPUS-MT（约119MB）后重试";
             r.remaining = r.total;
             return r;
         }
         List<String> texts = new ArrayList<>();
-        for (int idx : missing) texts.add(list.get(idx).text);
-        List<String> out = runMtJobBlocking(texts, pd, cancelled);
+        List<String> contexts = new ArrayList<>();
+        for (int idx : missing) {
+            texts.add(list.get(idx).text);
+            contexts.add(idx > 0 && list.get(idx - 1).text != null
+                ? list.get(idx - 1).text.replace('\t', ' ') : "");
+        }
+        List<String> out = runMtJobBlocking(texts, contexts, pd, cancelled);
         if (out == null) {
             r.error = mtJobError;
             r.cancelled = cancelled.getAsBoolean();
@@ -9171,7 +10655,8 @@ public class MainActivity extends Activity {
         r.cancelled = cancelled.getAsBoolean();
         r.remaining = Core.missingTranslationIndexes(list).size();
         if (r.remaining > 0 && !r.cancelled && r.error.isEmpty())
-            r.error = "部分句子离线翻译为空，可再点「AI译文」重试";
+            r.error = "部分句子离线翻译为空，可再点「AI译文」重试"
+                + (mtJobError.isEmpty() ? "" : "（" + mtJobError + "）");
         return r;
     }
 
@@ -9403,6 +10888,7 @@ public class MainActivity extends Activity {
      * for the English cues.
      */
     private void runOfflineTranscription() {
+        if (Core.isPreviewItem(currentItem)) { promptImportPreview("离线生成字幕"); return; }
         final Core.Item it = currentItem;
         if (it == null || "sample".equals(it.id)) {
             toast("示例对话不用生成字幕，打开一篇自己的材料再试");
@@ -9429,11 +10915,11 @@ public class MainActivity extends Activity {
             return;
         }
         boolean localExists = !it.path.isEmpty() && new File(it.path).exists();
-        if (!localExists && !it.isCloud()) {
+        if (!localExists && !it.isCloud() && !it.isStream()) {
             toast("媒体文件不在手机上了，请重新导入");
             return;
         }
-        if (!localExists && prefs.getString("bd_access", "").isEmpty()) {
+        if (!localExists && it.isCloud() && prefs.getString("bd_access", "").isEmpty()) {
             toast("百度网盘授权已失效，请点「百度网盘」重新授权后再生成字幕");
             return;
         }
@@ -9441,7 +10927,7 @@ public class MainActivity extends Activity {
         final int gen = ++offlineGen;
         ProgressDialog pd = new ProgressDialog(this);
         pd.setTitle("离线字幕（本地·免费）");
-        pd.setMessage(localExists ? "正在校验离线模型…" : "正在从百度网盘下载文件（播放不受影响）…");
+        pd.setMessage(localExists ? "正在校验离线模型…" : it.isStream() && !it.isCloud() ? "正在下载素材文件（播放不受影响）…" : "正在从百度网盘下载文件（播放不受影响）…");
         pd.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
         pd.setMax(100);
         pd.setCancelable(true);

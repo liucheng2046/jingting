@@ -4,7 +4,7 @@
 
 - **完全免费**：无会员、无内购、无广告。AI 功能用你自己配置的免费 API Key，或直接用本地离线模型（转录 + 翻译都可离线）。
 - **数据在本地**：材料库、字幕、生词、成绩都存在手机里；录音仅用于当次打分与本地回放。
-- **单文件原生实现**：纯 Java 手写界面，无 Gradle、无 AndroidX，APK 约 29MB（arm64）。
+- **单文件原生实现**：纯 Java 手写界面，无 Gradle、无 AndroidX，APK 约 35MB（v0.44）（arm64）。
 
 > 截图：暂未提供，欢迎在 Issue 里补充真机截图。
 
@@ -17,6 +17,8 @@
 - **排序与筛选**：按课号自然排序（同课对话/讲解/复习相邻），编号搜索直达，状态筛选，排序面板。
 - **后台播放**：切后台、锁屏继续播，通知栏/锁屏可暂停、跳句；音频焦点处理（来电自动暂停）。
 - **倍速**：0.5x – 2.0x，播放中切换不断，记住选择。
+- **播客搜索与订阅**：App 内搜索播客（Apple Podcasts 公开接口，无需 Key）或粘贴 RSS 地址订阅，单集可直接流式试听，也可勾选导入材料库；英文标题自动生成中文译题（播放页与列表显示，可长按重新翻译/隐藏）。
+- **分类弹窗**：分类多时不再横滑长条，「全部分类」弹窗一屏选完，可搜索、看篇数、最近使用优先。
 - **删除三区分**：删条目 / 只清已下载内容（保留条目）/ 只清字幕内容，批量操作同理。
 
 ### 逐句精听
@@ -32,7 +34,7 @@
 3. **导入字幕**：SRT/VTT/LRC，同名自动配对，视频内嵌字幕提取。
 
 ### 翻译
-- **离线翻译**：OPUS-MT 英译中本地模型（App 内下载约 119MB），逐句翻译天然对齐，永久免费无网。
+- **离线翻译**：默认腾讯 Hy-MT1.5-1.8B（1.25bit，App 内下载约 440MB，llama.cpp 本地推理，逐句带上下文）；OPUS-MT（约 119MB）保留为可选引擎。永久免费无网。
 - **云端翻译**：批量并发翻译 + 对齐校验，错位译文拒绝写入；可清除译文/重新翻译全部/单句重译。
 - 字幕与译文来源可分别切换云端/离线。
 
@@ -44,7 +46,7 @@
 
 ## 下载安装
 
-- 在本仓库 **Releases** 页下载最新 APK（`jingting-vX.Y.apk`）。若 Releases 暂无 APK，可按下方「构建方法」自行构建。
+- 在本仓库 **Releases** 页下载最新 APK（当前 v0.44，`jingting-v0.44.apk`，36,571,003 字节，SHA-256 `c49fcfc377abe3628376484a8fbbf6ff20889e49e330845a4f3eb23343151aed`）。若 Releases 暂无 APK，可按下方「构建方法」自行构建。
 - 要求：**Android 8.0+（API 26）、arm64 设备**（近几年手机基本都是）。
 - 直接覆盖安装即可升级，材料库、授权、Key、字幕、已下载模型全部保留。
 - 首次安装需允许「安装未知应用」；后台播放请在系统设置里给 App 放行省电限制（小米等机型）。
@@ -66,7 +68,7 @@
 - **Groq**：Whisper 转录免费额度高，但大陆网络需科学上网。
 
 ### 3. 离线模型（推荐，永久免费）
-设置页「离线转录」下载 SenseVoice 模型（约 240MB）、「离线翻译」下载 OPUS-MT 模型（约 119MB），支持断点续传与校验。下载后字幕生成与翻译全程无网、无 Key、无费用。
+设置页「离线转录」下载 SenseVoice 模型（约 240MB）、「离线翻译」下载 Hy-MT 模型（约 440MB，或 OPUS-MT 约 119MB），支持断点续传与校验。下载后字幕生成与翻译全程无网、无 Key、无费用。
 
 ## 构建方法
 
@@ -80,6 +82,7 @@
 ```bash
 bash fetch-native-libs.sh   # 从 sherpa-onnx 官方 Release 下载 v2.0.4 arm64 库与 silero_vad.onnx，并校验 SHA-256
 bash jni/build_jni.sh       # 构建 libopusmt_jni.so（需 clang，链接上一步的 libonnxruntime.so）
+bash jni/build_hymt.sh      # 构建 libhymt_jni.so + libc++_shared.so（需 NDK r27c 与含 STQ1_0 内核的 llama.cpp，见脚本注释）
 export ANDROID_TOOLCHAIN=/path/to/toolchain   # 内含 jdk17/ 与 sdk/build-tools/35.0.0、sdk/platforms/android-34
 export APK_OUT=$PWD/build/output              # 可选，APK 输出目录
 ./build.sh
@@ -88,7 +91,7 @@ export APK_OUT=$PWD/build/output              # 可选，APK 输出目录
 启动图标为自适应图标 XML（`res/mipmap-anydpi-v26/` + vector drawable），无需 PNG 即可构建（minSdk 26）。
 
 - 构建自动生成 debug keystore（`build/debug.keystore`，已 gitignore）签名；正式发布请换自己的签名。
-- 逻辑自测：`test/CoreTest.java`（纯 JVM，覆盖排序、断句、对齐、打分等 360+ 项断言）。
+- 逻辑自测：`test/CoreTest.java`（纯 JVM，覆盖排序、断句、对齐、打分等 400+ 项断言）。
 - 离线翻译 JNI 桥在 `jni/opus_mt_jni.c`，构建脚本 `jni/build_jni.sh`（无 NDK 交叉编译）；原生 `.so` 与 VAD 模型不入仓库，由 `fetch-native-libs.sh` 拉取。
 
 ## 架构说明
@@ -101,7 +104,7 @@ export APK_OUT=$PWD/build/output              # 可选，APK 输出目录
 
 ## 第三方组件与许可
 
-详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：sherpa-onnx（Apache-2.0）、ONNX Runtime（MIT）、SenseVoiceSmall 模型（App 内下载，不随包分发）、Silero VAD（MIT）、OPUS-MT 模型（CC BY 4.0，App 内下载）。
+详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：sherpa-onnx（Apache-2.0）、ONNX Runtime（MIT）、SenseVoiceSmall 模型（App 内下载，不随包分发）、Silero VAD（MIT）、OPUS-MT 模型（CC BY 4.0，App 内下载）、llama.cpp（MIT）、Hy-MT 模型（腾讯 HY 社区许可，App 内下载，Powered by Tencent HY）。
 
 ## 隐私
 

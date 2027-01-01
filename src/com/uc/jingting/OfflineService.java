@@ -39,6 +39,9 @@ public class OfflineService extends Service {
     // v0.30: OPUS-MT offline translation job (same ":offline" process)
     static final int MSG_MT_START = 11;
     static final int MSG_MT_CANCEL = 12;
+    // v0.43: Hy-MT offline translation job (llama.cpp, same process)
+    static final int MSG_HYMT_START = 21;
+    static final int MSG_HYMT_CANCEL = 22;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private volatile boolean cancelled = false;
@@ -52,8 +55,14 @@ public class OfflineService extends Service {
         handlerThread.start();
         messenger = new Messenger(new Handler(handlerThread.getLooper()) {
             @Override public void handleMessage(Message msg) {
-                if (msg.what == MSG_CANCEL || msg.what == MSG_MT_CANCEL) {
+                if (msg.what == MSG_CANCEL || msg.what == MSG_MT_CANCEL
+                        || msg.what == MSG_HYMT_CANCEL) {
                     cancelled = true;
+                } else if (msg.what == MSG_HYMT_START) {
+                    final Bundle data = msg.getData();
+                    final Messenger replyTo = msg.replyTo;
+                    cancelled = false;
+                    worker.execute(() -> runHyMtJob(data, replyTo));
                 } else if (msg.what == MSG_MT_START) {
                     final Bundle data = msg.getData();
                     final Messenger replyTo = msg.replyTo;
@@ -209,6 +218,86 @@ public class OfflineService extends Service {
             send(replyTo, MSG_ERROR, b);
         } finally {
             if (engine != null) engine.close();
+        }
+    }
+
+    /**
+     * v0.43: Hy-MT job. Input lines are escaped "english<TAB>prevEnglish"
+     * (prev = reference context, may be empty); results one per line in
+     * the same order. Progress per sentence; cancel keeps finished lines
+     * (result file is rewritten after every sentence so a cancel/kill
+     * mid-job still yields the finished prefix to the caller).
+     */
+    private void runHyMtJob(Bundle data, Messenger replyTo) {
+        final int gen = data.getInt("gen", 0);
+        String inputPath = data.getString("input", "");
+        String resultPath = data.getString("result", "");
+        String modelPath = data.getString("model", "");
+        CrashLog.breadcrumb(this, "hymt_translate", new File(inputPath).getName());
+        CrashLog.note(this, "Hy-MT 离线翻译开始");
+        HyMtEngine engine = null;
+        try {
+            java.util.List<String[]> lines = new java.util.ArrayList<>();
+            try (java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(new java.io.FileInputStream(inputPath),
+                        StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    int tab = line.indexOf('\t');
+                    if (tab < 0) lines.add(new String[]{Core.mtUnescapeLine(line), ""});
+                    else lines.add(new String[]{
+                        Core.mtUnescapeLine(line.substring(0, tab)),
+                        Core.mtUnescapeLine(line.substring(tab + 1))});
+                }
+            }
+            engine = new HyMtEngine(new File(modelPath));
+            java.util.List<String> out = new java.util.ArrayList<>();
+            for (int i = 0; i < lines.size(); i++) {
+                if (cancelled) break;
+                String zh;
+                try {
+                    zh = engine.translate(lines.get(i)[0], lines.get(i)[1]);
+                } catch (Exception e) {
+                    zh = "";
+                    CrashLog.note(this, "Hy-MT 单句失败 " + e.getMessage());
+                }
+                out.add(zh == null ? "" : zh);
+                writeMtResult(resultPath, out);
+                Bundle b = new Bundle();
+                b.putInt("gen", gen);
+                b.putInt("done", out.size());
+                b.putInt("total", lines.size());
+                send(replyTo, MSG_PROGRESS, b);
+            }
+            writeMtResult(resultPath, out);
+            CrashLog.note(this, "Hy-MT 离线翻译完成 " + out.size() + "/" + lines.size());
+            Bundle b = new Bundle();
+            b.putInt("gen", gen);
+            b.putInt("done", out.size());
+            b.putInt("total", lines.size());
+            b.putBoolean("cancelled", cancelled && out.size() < lines.size());
+            send(replyTo, MSG_DONE, b);
+        } catch (Throwable t) {
+            CrashLog.note(this, "Hy-MT 离线翻译异常 " + t);
+            Bundle b = new Bundle();
+            b.putInt("gen", gen);
+            b.putString("step", "hymt_translate");
+            b.putString("message", t.getClass().getSimpleName()
+                + (t.getMessage() == null ? "" : "：" + t.getMessage()));
+            send(replyTo, MSG_ERROR, b);
+        } finally {
+            if (engine != null) engine.close();
+        }
+    }
+
+    private void writeMtResult(String resultPath, java.util.List<String> out)
+            throws Exception {
+        File result = new File(resultPath);
+        try (FileOutputStream os = new FileOutputStream(result, false)) {
+            for (String zh : out)
+                os.write((Core.mtEscapeLine(zh) + "\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            os.getFD().sync();
         }
     }
 

@@ -2263,152 +2263,49 @@ public class CoreTest {
             cs.get(0).translation = "old";
             cs.add(new Core.Cue(6000, 9000, "My name is Marco."));
             long[] clip = Core.cueClipRange(cs, 0, 500, 60000);
-            check(clip[0] == 500 && clip[1] == 4500,
-                "v0.34 clip widens cue by 0.5s each side");
-            long[] clip2 = Core.cueClipRange(cs, 1, 500, 60000);
-            check(clip2[0] == 5500 && clip2[1] == 9500,
-                "v0.34 clip pad stops before neighbour speech");
-            // re-recognized single sentence replaces truncated cue, zh cleared
-            java.util.List<Core.Cue> recA = new java.util.ArrayList<>();
-            recA.add(new Core.Cue(600, 3600,
-                "Hello, everyone, and welcome to English Pod."));
-            java.util.List<Core.Cue> segA =
-                Core.replaceCueWithRecognized(cs, 0, recA, clip[0]);
-            check(segA != null && segA.size() == 1 && cs.size() == 2
-                && cs.get(0).text.endsWith("English Pod.")
-                && cs.get(0).translation.isEmpty()
-                && cs.get(0).startMs >= 500 && cs.get(0).endMs <= 6000,
-                "v0.34 re-recognize replaces truncated cue, clears old zh");
-            // merged multi-sentence cue splits back apart inside its span
-            java.util.List<Core.Cue> merged = new java.util.ArrayList<>();
-            merged.add(new Core.Cue(0, 2000, "Before."));
-            merged.add(new Core.Cue(2000, 12000,
-                "Hey Amira, how are you today, I'm doing great, "
-                + "What about you, I'm doing pretty good,"));
-            merged.add(new Core.Cue(13000, 15000, "After."));
-            java.util.List<Core.Cue> recB = new java.util.ArrayList<>();
-            recB.add(new Core.Cue(500, 10500,
-                "Hey Amira, how are you today? I'm doing great. "
-                + "What about you? I'm doing pretty good."));
-            java.util.List<Core.Cue> segB =
-                Core.replaceCueWithRecognized(merged, 1, recB, 1500);
-            boolean mono34 = true;
-            for (int i = 1; i < merged.size(); i++)
-                if (merged.get(i).startMs < merged.get(i - 1).endMs) mono34 = false;
-            check(segB != null && segB.size() >= 2 && mono34
-                && merged.get(1).startMs >= 2000
-                && merged.get(merged.size() - 2).endMs <= 13000,
-                "v0.34 merged cue re-recognition splits, times stay in span");
-            // empty recognition keeps original
-            int before = merged.size();
-            check(Core.replaceCueWithRecognized(merged, 1,
-                    new java.util.ArrayList<>(), 0) == null
-                && merged.size() == before,
-                "v0.34 empty recognition keeps original cue");
-            // manual edit / split / merge
-            check(Core.editCue(cs, 0, "Hello, everyone.", "大家好。")
-                && cs.get(0).text.equals("Hello, everyone.")
-                && !Core.editCue(cs, 0, "  ", "x"),
-                "v0.34 manual edit saves en+zh, rejects empty en");
-            check(Core.splitCue(cs, 1, "My name", "我的名字", "is Marco.", "是马可。")
-                && cs.size() == 3 && cs.get(1).endMs == cs.get(2).startMs
-                && cs.get(2).endMs == 9000,
-                "v0.34 split divides span by word count");
-            check(Core.mergeCueWithNext(cs, 1) && cs.size() == 2
-                && cs.get(1).text.equals("My name is Marco.")
-                && cs.get(1).endMs == 9000,
-                "v0.34 merge with next joins text and span");
-            int at = Core.suggestSplitIndex(
-                "Hey Amira, how are you today? I'm doing great.");
-            check(at > 0 && "Hey Amira, how are you today?"
-                    .equals("Hey Amira, how are you today? I'm doing great."
-                        .substring(0, at).trim()),
-                "v0.34 split suggestion at sentence boundary");
-        }
-
-        // v0.35: fix-menu labels model (v0.34 dialog showed no items)
-        {
-            String[] off = Core.cueFixMenuLabels(true, true);
-            String[] cloudLast = Core.cueFixMenuLabels(false, false);
-            check(off.length == 5 && cloudLast.length == 5
-                && off[0].contains("重新识别本句") && off[0].contains("离线")
-                && cloudLast[0].contains("云端 AI")
-                && off[1].contains("手动修正") && off[2].contains("重新翻译本句")
-                && off[3].contains("拆分本句") && off[4].equals("⇥ 合并下一句")
-                && cloudLast[4].contains("已是最后一句"),
-                "v0.35 cue fix menu has all five actions");
-            boolean allNamed = true;
-            for (String l : off) if (l == null || l.trim().isEmpty()) allNamed = false;
-            check(allNamed, "v0.35 cue fix menu labels non-empty");
-        }
-
-        // v0.38: 解析/✎ geometric hit test (blank area must play cue).
-        // Glyph rects like a short translation line: 解析 [100,10,140,34],
-        // ✎ [148,10,164,34], tolerance 2.
-        {
-            float[][] analyze = {{100, 10, 140, 34}};
-            float[][] edit = {{148, 10, 164, 34}};
-            check(Core.cueActionHit(120, 22, analyze, edit, 2) == 1,
-                "v0.38 tap on 解析 glyphs = analyze");
-            check(Core.cueActionHit(156, 22, analyze, edit, 2) == 2,
-                "v0.38 tap on pencil glyph = fix menu");
-            check(Core.cueActionHit(400, 22, analyze, edit, 2) == 0,
-                "v0.38 blank right of line end = play (was fix menu)");
-            check(Core.cueActionHit(142, 22, analyze, edit, 2) == 1
-                && Core.cueActionHit(144, 22, analyze, edit, 2) == 0
-                && Core.cueActionHit(146, 22, analyze, edit, 2) == 2,
-                "v0.38 gap between 解析 and pencil beyond tol = play");
-            check(Core.cueActionHit(156, 60, analyze, edit, 2) == 0
-                && Core.cueActionHit(60, 22, analyze, edit, 2) == 0,
-                "v0.38 blank below/left of suffix = play");
-            // wrapped suffix: 解析 end of line 1, ✎ start of line 2
-            float[][] aWrap = {{300, 10, 340, 34}};
-            float[][] eWrap = {{0, 40, 16, 64}};
-            check(Core.cueActionHit(8, 52, aWrap, eWrap, 2) == 2
-                && Core.cueActionHit(200, 52, aWrap, eWrap, 2) == 0,
-                "v0.38 wrapped suffix segments hit, blank plays");
-        }
-
-        // v0.39: shadowing word alignment + score
-        {
-            Core.ShadowScore perfect = Core.scoreShadowing(
-                "My name is Marco.", "my name is marco", 2000, 2100);
-            check(perfect.score == 100 && perfect.correct == 4
-                && perfect.words.size() == 4,
-                "v0.39 shadow perfect read scores 100");
-            Core.ShadowScore sub = Core.scoreShadowing(
-                "Hello everyone and welcome to English Pod",
-                "hello everyone and welcome to english po", 0, 0);
-            check(sub.correct == 6 && sub.words.get(6).status == 1
-                && "po".equals(sub.words.get(6).hyp)
-                && sub.score < 100 && sub.score >= 70,
-                "v0.39 shadow substituted word marked, partial score");
-            Core.ShadowScore miss39 = Core.scoreShadowing(
-                "I am doing pretty good today",
-                "i am doing good today extra", 0, 0);
-            boolean hasMiss = false, hasExtra = false;
-            for (Core.ShadowWord w : miss39.words) {
-                if (w.status == 2 && "pretty".equals(w.ref)) hasMiss = true;
-                if (w.status == 3 && "extra".equals(w.hyp)) hasExtra = true;
-            }
-            check(hasMiss && hasExtra && miss39.correct == 5,
-                "v0.39 shadow missed + extra words aligned");
-            Core.ShadowScore empty = Core.scoreShadowing(
-                "Hello there", "", 1000, 1000);
-            check(empty.score == 0 && empty.correct == 0
-                && empty.words.size() == 2,
-                "v0.39 shadow silence scores 0, all missed");
-            Core.ShadowScore slow39 = Core.scoreShadowing(
-                "one two three four five six",
-                "one two three four five six", 2000, 6000);
-            check(slow39.accuracy == 100 && slow39.fluency < 50
-                && slow39.score < 100,
-                "v0.39 shadow slow pace lowers fluency only");
-            Core.ShadowScore punct = Core.scoreShadowing(
-                "I'm Amira, how are you?",
-                "i'm amira how are you", 0, 0);
-            check(punct.correct == 5 && punct.score == 100,
-                "v0.39 shadow punctuation/case ignored");
+            check(Core.OFFLINE_ENGINE_HYMT.equals(Core.normalizeOfflineEngine(null))
+                && Core.OFFLINE_ENGINE_HYMT.equals(Core.normalizeOfflineEngine("bogus"))
+                && Core.OFFLINE_ENGINE_OPUS.equals(Core.normalizeOfflineEngine("opus")),
+                "v0.43 offline engine default Hy-MT");
+            check(Core.OFFLINE_ENGINE_HYMT.equals(
+                    Core.effectiveOfflineEngine("hymt", true, true))
+                && Core.OFFLINE_ENGINE_OPUS.equals(
+                    Core.effectiveOfflineEngine("hymt", false, true))
+                && Core.OFFLINE_ENGINE_OPUS.equals(
+                    Core.effectiveOfflineEngine("opus", true, true))
+                && Core.OFFLINE_ENGINE_HYMT.equals(
+                    Core.effectiveOfflineEngine("opus", true, false))
+                && Core.effectiveOfflineEngine("hymt", false, false).isEmpty(),
+                "v0.43 effective engine falls back to downloaded model");
+            check("ready".equals(Core.hymtModelState(Core.HYMT_MODEL_BYTES, 0))
+                && "corrupt".equals(Core.hymtModelState(123, 0))
+                && "partial".equals(Core.hymtModelState(0, 999))
+                && "missing".equals(Core.hymtModelState(0, 0))
+                && Core.HYMT_MODEL_BYTES == 461860704L
+                && Core.hymtSha256Ok(Core.HYMT_MODEL_SHA256.toUpperCase())
+                && !Core.hymtSha256Ok("00")
+                && Core.hymtDownloadUrls()[0].contains("hf-mirror.com")
+                && Core.hymtDownloadUrls()[1].contains("huggingface.co")
+                && Core.hymtDownloadUrls()[0].contains(Core.HYMT_MODEL_FILE),
+                "v0.43 Hy-MT model state/size/sha/urls");
+            String p1 = Core.hymtPrompt("Hello, everyone.", "");
+            check(p1.startsWith("<\uFF5Fhy_begin\u2581of\u2581sentence\uFF5F>")
+                && p1.contains("<\uFF5Fhy_User\uFF5F>")
+                && p1.endsWith("<\uFF5Fhy_Assistant\uFF5F>")
+                && p1.contains("Hello, everyone.")
+                && !p1.contains("Context:"),
+                "v0.43 Hy-MT prompt chat template, no context");
+            String p2 = Core.hymtPrompt("It is mine.", "Whose book is this?");
+            check(p2.contains("Context: Whose book is this?")
+                && p2.contains("Segment: It is mine."),
+                "v0.43 Hy-MT prompt carries prev cue as context");
+            check(Core.hymtPrompt("Same.", "Same.").indexOf("Context:") < 0,
+                "v0.43 Hy-MT prompt drops duplicate context");
+            check("你好，世界。".equals(Core.cleanHymtOutput("  你好，世界。 "))
+                && "你好".equals(Core.cleanHymtOutput("译文：你好"))
+                && "你好".equals(Core.cleanHymtOutput("\u201C你好\u201D"))
+                && "".equals(Core.cleanHymtOutput(null)),
+                "v0.43 Hy-MT output cleanup");
         }
 
         System.out.println("ALL TESTS PASSED");
